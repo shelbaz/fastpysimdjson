@@ -218,7 +218,9 @@ escapes and the default separators. `ensure_ascii`, `indent`, `separators`,
 passed to `json.dumps` itself, which produces the result or raises its usual
 exception: a `cls` argument or other encoder options, `skipkeys`, a circular
 reference, `NaN` with `allow_nan=False`, a key or a value that `json` cannot
-serialize. `dump(obj, fp, **kw)` writes `dumps(obj, **kw)` to `fp`.
+serialize. `dump(obj, fp, **kw)` writes the same text to `fp`, as `json.dump`
+does, in chunks of about 64 KiB passed to `fp.write`: the whole document is
+never held in memory.
 
 ### `dumpb`: like `orjson.dumps`
 
@@ -672,8 +674,10 @@ The benchmark scripts need simdjson-data and the `bench` extra (orjson,
 jiter, msgspec, pysimdjson, cysimdjson). `bench.py` times `loads` against
 `json.loads`, orjson and jiter, `bench_lazy.py` times `parse` against pysimdjson and
 cysimdjson, `bench_dumps.py` times `dumps` against `json.dumps` and `dumpb`
-against orjson and msgspec, `bench_many.py` times `loads_many`, and
-`bench_minify.py` times `minify` against parsing and serializing again.
+against orjson and msgspec, `bench_dump.py` times `dump` (writing to a file)
+against `json.dump`, python-rapidjson and jsonyx, `bench_many.py` times
+`loads_many`, and `bench_minify.py` times `minify` against parsing and
+serializing again.
 
 pip:
 
@@ -682,6 +686,7 @@ python -m pip install -e ".[bench]"
 python bench.py
 python bench_lazy.py
 python bench_dumps.py
+python bench_dump.py
 python bench_many.py
 python bench_minify.py
 ```
@@ -693,6 +698,7 @@ uv pip install -e ".[bench]"
 python bench.py
 python bench_lazy.py
 python bench_dumps.py
+python bench_dump.py
 python bench_many.py
 python bench_minify.py
 ```
@@ -824,6 +830,66 @@ the 886 MB GH Archive file into dataclasses at 1.82 GB/s on one thread,
 `dumps` returns exactly the `str` of `json.dumps` and is 4.3 times faster
 (geometric mean over the 22 files; from 2.7 times on `citm_catalog.json` to
 10.4 times on `canada.json`).
+
+### `dump` against `json.dump`, python-rapidjson and jsonyx
+
+`dump` writes to the file as it goes, in chunks of about 64 KiB, so the whole
+document is never in memory. Apple M4 Max, Python 3.15.2, python-rapidjson
+1.26, jsonyx 2.6.0 (which has no streaming option yet), a list of a million
+small dicts written to `/dev/null` as compact UTF-8 (`separators=(",", ":")`,
+`ensure_ascii=False`); the memory is the growth of the peak resident size:
+
+| writer | time | peak memory |
+| :--- | ---: | ---: |
+| `fastsimdjson.dump` | 165 ms | 8 MiB |
+| `fp.write(fastsimdjson.dumps(obj))` | 176 ms | 261 MiB |
+| `json.dump` | 2311 ms | 8 MiB |
+| `jsonyx.dump` | 279 ms | 186 MiB |
+| `rapidjson.dump(chunk_size=65536)` | 290 ms | 37 MiB |
+
+`bench_dump.py` times the cases of
+[issue #19](https://github.com/simdjson/fastpysimdjson/issues/19), on the same
+machine, with the same output for all: each time is relative to the fastest,
+and the fastest time is per character for strings (of 65,536 characters), per
+call for the other values and per item for the large list (262,144 small
+dicts). The single values mostly measure the cost of a call. A long string
+that needs no escape is not transcoded: `dump` passes it to `fp.write` as it
+is (with `ensure_ascii=False`). A control character (`7-bit escape`) becomes
+six bytes: fastsimdjson, json and jsonyx are then about even.
+
+| case | json | fastsimdjson | jsonyx | rapidjson | fastest time |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| 7-bit character | 14.56x | 1.00x | 9.16x | 13.03x | 0.06 ns |
+| 8-bit character | 26.43x | 1.00x | 16.74x | 52.05x | 0.04 ns |
+| 11-bit character | 21.81x | 1.00x | 11.16x | 49.60x | 0.05 ns |
+| 16-bit character | 22.63x | 1.00x | 11.62x | 53.92x | 0.05 ns |
+| 21-bit character | 20.32x | 1.00x | 6.51x | 38.28x | 0.10 ns |
+| 7-in-16-bit character | 20.95x | 1.00x | 10.14x | 50.34x | 0.06 ns |
+| 7-in-32-bit character | 20.83x | 1.00x | 6.42x | 31.98x | 0.10 ns |
+| 11-in-32-bit character | 21.21x | 1.00x | 6.49x | 25.61x | 0.10 ns |
+| 16-in-32-bit character | 20.37x | 1.00x | 6.29x | 27.92x | 0.10 ns |
+| double quote escape | 2.21x | 1.00x | 1.98x | 4.57x | 0.66 ns |
+| backslash escape | 1.44x | 1.00x | 1.99x | 4.54x | 0.66 ns |
+| character escape | 1.77x | 1.00x | 1.66x | 4.50x | 0.67 ns |
+| 7-bit escape | 1.04x | 1.11x | 1.00x | 4.03x | 1.43 ns |
+| null | 5.18x | 1.00x | 4.98x | 2.10x | 194.74 ns |
+| boolean | 5.12x | 1.00x | 5.04x | 2.11x | 198.29 ns |
+| empty string | 5.22x | 1.00x | 5.12x | 2.16x | 193.95 ns |
+| fixed-point float | 5.52x | 1.00x | 5.19x | 2.51x | 216.00 ns |
+| scientific float | 6.13x | 1.00x | 5.56x | 2.94x | 212.22 ns |
+| minimum float | 6.33x | 1.00x | 5.71x | 3.07x | 216.26 ns |
+| maximum float | 8.71x | 1.00x | 8.16x | 5.66x | 222.12 ns |
+| 32-bit (+) integer | 5.31x | 1.00x | 5.00x | 2.23x | 200.44 ns |
+| 32-bit (-) integer | 5.30x | 1.00x | 4.93x | 2.21x | 202.60 ns |
+| 64-bit (+) integer | 5.13x | 1.00x | 4.82x | 2.36x | 209.00 ns |
+| 64-bit (-) integer | 5.29x | 1.00x | 4.92x | 2.35x | 204.31 ns |
+| >64-bit (+) integer | 4.61x | 1.00x | 4.28x | 2.02x | 234.50 ns |
+| >64-bit (-) integer | 4.63x | 1.00x | 4.35x | 2.07x | 232.52 ns |
+| empty list | 5.50x | 1.00x | 4.75x | 2.26x | 207.51 ns |
+| non-empty list | 6.74x | 1.00x | 4.75x | 2.35x | 213.32 ns |
+| empty dictionary | 5.76x | 1.00x | 4.86x | 2.34x | 204.54 ns |
+| non-empty dictionary | 6.67x | 1.00x | 4.36x | 2.19x | 235.70 ns |
+| large list | 20.38x | 1.00x | 1.82x | 1.87x | 43.41 ns |
 
 ### `dumpb` against orjson and msgspec
 

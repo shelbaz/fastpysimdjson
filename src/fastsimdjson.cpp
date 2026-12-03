@@ -105,9 +105,11 @@ inline int new_dict_set_item(PyObject *mp, PyObject *key, PyObject *item, Py_has
 #ifdef _MSC_VER
 #define FSJ_ALWAYS_INLINE __forceinline
 #define FSJ_NOINLINE __declspec(noinline)
+#define FSJ_UNLIKELY(x) (x)
 #else
 #define FSJ_ALWAYS_INLINE __attribute__((always_inline)) inline
 #define FSJ_NOINLINE __attribute__((noinline))
+#define FSJ_UNLIKELY(x) __builtin_expect(!!(x), 0)
 #endif
 
 namespace {
@@ -316,12 +318,20 @@ inline bool is_ascii(const char *s, size_t len) {
 // Decode non-ASCII UTF-8 that simdjson has already validated.
 PyObject *decode_utf8(const char *str, size_t len) {
   const uint8_t *s = reinterpret_cast<const uint8_t *>(str);
-  size_t nchars = 0;
+  size_t nchars;
   uint8_t maxlead = 0;
-  for (size_t i = 0; i < len; i++) {
-    uint8_t c = s[i];
-    nchars += (c & 0xC0) != 0x80;
-    maxlead = c > maxlead ? c : maxlead;
+  if (len >= 64) {
+    nchars = simdutf::count_utf8(str, len);
+    for (size_t i = 0; i < len; i++) { // vectorized: no dependency but the max
+      maxlead = s[i] > maxlead ? s[i] : maxlead;
+    }
+  } else {
+    nchars = 0;
+    for (size_t i = 0; i < len; i++) {
+      uint8_t c = s[i];
+      nchars += (c & 0xC0) != 0x80;
+      maxlead = c > maxlead ? c : maxlead;
+    }
   }
   Py_UCS4 maxchar = maxlead >= 0xF0 ? 0x10FFFF : maxlead >= 0xC4 ? 0xFFFF : 0xFF;
   PyObject *u = PyUnicode_New(Py_ssize_t(nchars), maxchar);
@@ -382,6 +392,12 @@ inline PyObject *new_ascii(const char *s, size_t len) {
     memcpy(PyUnicode_1BYTE_DATA(u), s, len);
   }
   return u;
+}
+
+// A str from valid UTF-8: the output of dumps, which never holds a
+// surrogate. Faster than PyUnicode_DecodeUTF8, which validates.
+inline PyObject *new_from_utf8(const char *s, size_t len) {
+  return is_ascii(s, len) ? new_ascii(s, len) : decode_utf8(s, len);
 }
 
 // Create a str from UTF-8 (already validated by simdjson).
@@ -2233,6 +2249,35 @@ inline char *write_escaped_ascii(char *p, uint8_t c) {
   return p + ESCAPES.entry[c][7];
 }
 
+#if FSJ_SSE2 || FSJ_NEON
+// Writes the 16 bytes at s to p, escaping those in mask (from
+// escape_mask16, not zero); p has the 16 bytes already. Every escape of the
+// block is written before the next load: text where most characters need
+// one (quotes, backslashes) would otherwise reload the block at each
+// character. Out of line, as escapes are rare in most text.
+FSJ_NOINLINE char *escape_block(char *p, const char *s, uint64_t mask) {
+#if FSJ_NEON
+  mask &= 0x8888888888888888ULL; // one bit per byte (of the four)
+#endif
+  char block[32];
+  memcpy(block, s, 16);
+  size_t done = 0; // bytes of the block written
+  do {
+#if FSJ_NEON
+    size_t k = size_t(ctz64(mask)) / 4;
+#else
+    size_t k = size_t(ctz64(mask));
+#endif
+    p += k - done; // the bytes before k are in place
+    p = write_escaped_ascii(p, uint8_t(block[k]));
+    done = k + 1;
+    memcpy(p, block + done, 16); // the rest of the block, speculative
+    mask &= mask - 1;
+  } while (mask != 0);
+  return p + 16 - done;
+}
+#endif
+
 // Copies s[0, len) to p, escaping the ASCII characters that need it; bytes
 // >= 0x80 (UTF-8 sequences) are copied as they are. p must have room for
 // 6 * len + 16 bytes. Returns the new end.
@@ -2247,15 +2292,8 @@ inline char *escape_into(char *p, const char *s, size_t len, bool escape_del) {
       i += 16;
       continue;
     }
-#if FSJ_SSE2
-    size_t k = size_t(ctz64(mask));
-#else
-    size_t k = size_t(ctz64(mask)) / 4;
-#endif
-    p += k;
-    i += k;
-    p = write_escaped_ascii(p, uint8_t(s[i]));
-    i++;
+    p = escape_block(p, s + i, uint64_t(mask));
+    i += 16;
   }
 #else
   // No SIMD (WebAssembly, other targets): 8 bytes at a time, so that under
@@ -2383,7 +2421,26 @@ inline char *escape_into_wide(char *p, const char *s, size_t len, bool escape_de
   return escape_into(p, s, len, escape_del);
 }
 
-struct Encoder {
+// Whether a str of the given kind (not ASCII) holds a character that json
+// escapes with ensure_ascii=False: a control character, '"' or '\\'.
+// Vectorized by the compiler.
+template <class T> bool wide_needs_escape(const T *d, size_t n) {
+  bool bad = false;
+  for (size_t i = 0; i < n; i++) {
+    T c = d[i];
+    bad |= (c < 0x20) | (c == '"') | (c == '\\');
+  }
+  return bad;
+}
+inline bool wide_needs_escape(int kind, const void *data, size_t n) {
+  return kind == PyUnicode_1BYTE_KIND   ? wide_needs_escape(static_cast<const uint8_t *>(data), n)
+         : kind == PyUnicode_2BYTE_KIND ? wide_needs_escape(static_cast<const uint16_t *>(data), n)
+                                        : wide_needs_escape(static_cast<const uint32_t *>(data), n);
+}
+
+// Stream: dump, which writes the output in chunks; dumps does not, and
+// its loops have no check for it.
+template <bool Stream> struct EncoderT {
   OutBuf out;
   bool ensure_ascii = true;
   bool ascii_output = true; // ensure_ascii, and ASCII separators and indent
@@ -2396,6 +2453,119 @@ struct Encoder {
   std::string indent;
   int level = 0;
   std::vector<PyObject *> path; // containers being encoded
+  // dump streams: once the output reaches flush_at bytes, it goes to
+  // write (fp.write) between two items of a container. dumps never flushes.
+  size_t flush_at = SIZE_MAX;
+  size_t flush_limit = SIZE_MAX; // flush_at, less the size of the pieces
+  PyObject *write = nullptr;   // borrowed
+  size_t chars_written = 0;    // characters passed to write so far
+
+  // With str output (dumps and dump) and ensure_ascii=False, a long str
+  // that needs no escape is not transcoded to UTF-8 and back: the output is
+  // a list of pieces, the str itself between the text before and after it
+  // (decoded from the buffer). dumps joins them, dump writes them.
+  bool str_pieces = false;
+  std::vector<PyObject *> pieces; // new references
+  static constexpr size_t PIECE_MIN = 1024; // characters
+
+  EncoderT() = default;
+  EncoderT(const EncoderT &) = delete;
+  EncoderT &operator=(const EncoderT &) = delete;
+  ~EncoderT() {
+    for (PyObject *p : pieces) {
+      Py_DECREF(p);
+    }
+  }
+
+  // The buffer as a str: valid UTF-8, since it is cut between characters.
+  PyObject *buffer_str() {
+    return ascii_output ? new_ascii(out.data(), out.size())
+                        : new_from_utf8(out.data(), out.size());
+  }
+
+  // Moves the buffer to the pieces.
+  int cut_piece() {
+    if (out.len == 0) {
+      return ENCODE_OK;
+    }
+    PyObject *s = buffer_str();
+    if (s == nullptr) {
+      return ENCODE_ERROR;
+    }
+    pieces.push_back(s);
+    consume(out.len);
+    out.len = 0;
+    return ENCODE_OK;
+  }
+
+  // The whole output, as a str (dumps).
+  PyObject *result() {
+    if (pieces.empty()) {
+      return buffer_str();
+    }
+    if (cut_piece() != ENCODE_OK) {
+      return nullptr;
+    }
+    PyObject *list = PyList_New(Py_ssize_t(pieces.size()));
+    if (list == nullptr) {
+      return nullptr;
+    }
+    for (size_t i = 0; i < pieces.size(); i++) {
+      PyList_SET_ITEM(list, Py_ssize_t(i), pieces[i]); // steals the reference
+    }
+    pieces.clear();
+    PyObject *empty = PyUnicode_New(0, 0);
+    PyObject *r = empty == nullptr ? nullptr : PyUnicode_Join(empty, list);
+    Py_XDECREF(empty);
+    Py_DECREF(list);
+    return r;
+  }
+
+  // Passes str s to write.
+  int write_str(PyObject *s) {
+    size_t n = size_t(PyUnicode_GET_LENGTH(s));
+    PyObject *r = PyObject_CallOneArg(write, s);
+    if (r == nullptr) {
+      return ENCODE_ERROR;
+    }
+    Py_DECREF(r);
+    chars_written += n;
+    return ENCODE_OK;
+  }
+
+  // Passes the output to write. Flushes happen between items, so the
+  // output ends with a whole UTF-8 character.
+  FSJ_NOINLINE int flush() {
+    int rc = ENCODE_OK;
+    for (size_t i = 0; i < pieces.size(); i++) {
+      if (rc == ENCODE_OK) {
+        rc = write_str(pieces[i]);
+      }
+      Py_DECREF(pieces[i]);
+    }
+    pieces.clear();
+    flush_limit = flush_at;
+    if (rc != ENCODE_OK || out.len == 0) {
+      return rc;
+    }
+    PyObject *s = buffer_str();
+    if (s == nullptr) {
+      return ENCODE_ERROR;
+    }
+    rc = write_str(s);
+    Py_DECREF(s);
+    out.len = 0;
+    return rc;
+  }
+  // The pieces count toward the next flush.
+  void consume(size_t n) { flush_limit = flush_limit > n ? flush_limit - n : 0; }
+  inline int maybe_flush() {
+    if constexpr (Stream) {
+      return FSJ_UNLIKELY(out.len >= flush_limit) ? flush() : ENCODE_OK;
+    } else {
+      return ENCODE_OK;
+    }
+  }
 
   void newline_indent() {
     out.push_back('\n');
@@ -2441,6 +2611,23 @@ struct Encoder {
     return p;
   }
 
+  // A long str that needs no escape, as a piece (out of line: it would
+  // weigh on encode_str). NOT_A_PIECE when it needs an escape.
+  static constexpr int NOT_A_PIECE = 2;
+  FSJ_NOINLINE int encode_str_piece(PyObject *s, int kind, const void *data, size_t len) {
+    if (wide_needs_escape(kind, data, len)) {
+      return NOT_A_PIECE;
+    }
+    out.push_back('"');
+    if (cut_piece() != ENCODE_OK) {
+      return ENCODE_ERROR;
+    }
+    pieces.push_back(Py_NewRef(s));
+    consume(len * size_t(kind));
+    out.push_back('"');
+    return ENCODE_OK;
+  }
+
   // The leaf encoders are out of line, which keeps the frames of the
   // recursive encode small (json.dumps handles deep nesting, so must we).
   FSJ_NOINLINE int encode_str(PyObject *s) {
@@ -2468,6 +2655,12 @@ struct Encoder {
       *p++ = '"';
       out.len = size_t(p - out.buf);
       return ENCODE_OK;
+    }
+    if (str_pieces && len >= PIECE_MIN && PyUnicode_CheckExact(s)) {
+      int rc = encode_str_piece(s, kind, data, len);
+      if (rc != NOT_A_PIECE) {
+        return rc;
+      }
     }
     // UTF-8 output: transcode with simdutf, then escape the few ASCII
     // characters that need it. simdutf rejects lone surrogates, which json
@@ -2592,7 +2785,10 @@ struct Encoder {
 #ifdef Py_GIL_DISABLED
     bool snapshot = true; // another thread may change the dict
 #else
-    // Python code (default, key comparisons) may change the dict.
+    // Python code (default, key comparisons) may change the dict. fp.write
+    // may too, but the dict is not copied for it: PyDict_Next checks its
+    // bounds and we hold the key and the value, and json's C encoder also
+    // iterates over the live dict while calling Python code.
     bool snapshot = sort_keys || default_fn != nullptr || !PyDict_CheckExact(o);
 #endif
     if (snapshot) {
@@ -2608,6 +2804,9 @@ struct Encoder {
           break;
         }
         rc = encode_item(PyTuple_GET_ITEM(pair, 0), PyTuple_GET_ITEM(pair, 1), i == 0);
+        if (rc == ENCODE_OK) {
+          rc = maybe_flush();
+        }
       }
       Py_DECREF(items);
     } else {
@@ -2648,6 +2847,9 @@ struct Encoder {
       begin_item(i == 0);
       int rc = encode(item);
       Py_DECREF(item);
+      if (rc == ENCODE_OK) {
+        rc = maybe_flush();
+      }
       if (rc != ENCODE_OK) {
         return rc;
       }
@@ -2710,7 +2912,7 @@ PyObject *json_dumps = nullptr;
 // Reads the json.dumps keywords. Returns false when the call should go to
 // json.dumps (unknown or unusual arguments); sets an error and returns false
 // with *error set on failure.
-bool configure(Encoder &e, PyObject *kwargs, bool *error) {
+template <class Encoder> bool configure(Encoder &e, PyObject *kwargs, bool *error) {
   *error = false;
   if (kwargs == nullptr) {
     return true;
@@ -2819,11 +3021,12 @@ bool configure(Encoder &e, PyObject *kwargs, bool *error) {
 }
 
 PyObject *dumps(PyObject *, PyObject *args, PyObject *kwargs) {
-  Encoder e;
+  EncoderT<false> e;
   bool error = false;
   if (PyTuple_GET_SIZE(args) != 1 || !configure(e, kwargs, &error)) {
     return error ? nullptr : PyObject_Call(json_dumps, args, kwargs);
   }
+  e.str_pieces = !e.ensure_ascii;
   int rc;
   try {
     rc = e.encode(PyTuple_GET_ITEM(args, 0));
@@ -2836,8 +3039,7 @@ PyObject *dumps(PyObject *, PyObject *args, PyObject *kwargs) {
   if (rc == ENCODE_FALLBACK) {
     return PyObject_Call(json_dumps, args, kwargs);
   }
-  return e.ascii_output ? new_ascii(e.out.data(), e.out.size())
-                        : PyUnicode_DecodeUTF8(e.out.data(), Py_ssize_t(e.out.size()), nullptr);
+  return e.result();
 }
 
 // ---------------------------------------------------------------------------
@@ -3646,28 +3848,107 @@ PyObject *dumpb(PyObject *, PyObject *const *args, Py_ssize_t nargs, PyObject *k
   return e.out.take_bytes();
 }
 
-// dump(obj, fp, **kw): fp.write(dumps(obj, **kw)).
+// dump(obj, fp, **kw): the output of json.dump, written in chunks of about
+// DUMP_CHUNK bytes, so that the whole document is never held in memory
+// (one string or list item larger than a chunk is written whole).
+const size_t DUMP_CHUNK = 64 * 1024;
+PyObject *json_dump = nullptr;
+PyObject *json_JSONEncoder = nullptr;
+
+// The fallback once some output is written: json's encoder writes the same
+// text, so we skip the characters already written and write the rest.
+// (Errors leave the partial output in fp, as json.dump does.)
+PyObject *dump_rest(PyObject *obj, PyObject *write, PyObject *kwargs, size_t skip) {
+  PyObject *empty = PyTuple_New(0);
+  if (empty == nullptr) {
+    return nullptr;
+  }
+  // configure accepts cls=None, which JSONEncoder does not take.
+  PyObject *kw = kwargs == nullptr ? nullptr : PyDict_Copy(kwargs);
+  if (kw != nullptr && PyDict_GetItemString(kw, "cls") != nullptr &&
+      PyDict_DelItemString(kw, "cls") < 0) {
+    Py_CLEAR(kw);
+  }
+  PyObject *enc = kwargs != nullptr && kw == nullptr ? nullptr
+                                                     : PyObject_Call(json_JSONEncoder, empty, kw);
+  Py_XDECREF(kw);
+  Py_DECREF(empty);
+  if (enc == nullptr) {
+    return nullptr;
+  }
+  PyObject *chunks = PyObject_CallMethod(enc, "iterencode", "O", obj);
+  Py_DECREF(enc);
+  PyObject *it = chunks == nullptr ? nullptr : PyObject_GetIter(chunks);
+  Py_XDECREF(chunks);
+  if (it == nullptr) {
+    return nullptr;
+  }
+  PyObject *chunk;
+  while ((chunk = PyIter_Next(it)) != nullptr) {
+    Py_ssize_t n = PyUnicode_Check(chunk) ? PyUnicode_GET_LENGTH(chunk) : 0;
+    PyObject *r = nullptr;
+    if (size_t(n) <= skip) {
+      skip -= size_t(n);
+      r = Py_NewRef(Py_None);
+    } else if (skip > 0) {
+      PyObject *tail = PyUnicode_Substring(chunk, Py_ssize_t(skip), n);
+      skip = 0;
+      r = tail == nullptr ? nullptr : PyObject_CallOneArg(write, tail);
+      Py_XDECREF(tail);
+    } else {
+      r = PyObject_CallOneArg(write, chunk);
+    }
+    Py_DECREF(chunk);
+    if (r == nullptr) {
+      Py_DECREF(it);
+      return nullptr;
+    }
+    Py_DECREF(r);
+  }
+  Py_DECREF(it);
+  if (PyErr_Occurred()) {
+    return nullptr;
+  }
+  Py_RETURN_NONE;
+}
+
 PyObject *dump(PyObject *, PyObject *args, PyObject *kwargs) {
   if (PyTuple_GET_SIZE(args) != 2) {
     PyErr_SetString(PyExc_TypeError, "dump() takes exactly 2 positional arguments (obj, fp)");
     return nullptr;
   }
-  PyObject *obj_only = PyTuple_GetSlice(args, 0, 1);
-  if (obj_only == nullptr) {
+  PyObject *obj = PyTuple_GET_ITEM(args, 0);
+  EncoderT<true> e;
+  bool error = false;
+  if (!configure(e, kwargs, &error)) {
+    return error ? nullptr : PyObject_Call(json_dump, args, kwargs);
+  }
+  PyObject *write = PyObject_GetAttrString(PyTuple_GET_ITEM(args, 1), "write");
+  if (write == nullptr) {
     return nullptr;
   }
-  PyObject *s = dumps(nullptr, obj_only, kwargs);
-  Py_DECREF(obj_only);
-  if (s == nullptr) {
-    return nullptr;
+  e.write = write;
+  e.flush_at = e.flush_limit = DUMP_CHUNK;
+  e.str_pieces = !e.ensure_ascii;
+  int rc;
+  try {
+    rc = e.encode(obj);
+    if (rc == ENCODE_OK) {
+      rc = e.flush();
+    }
+  } catch (const std::bad_alloc &) {
+    Py_DECREF(write);
+    return PyErr_NoMemory();
   }
-  PyObject *r = PyObject_CallMethod(PyTuple_GET_ITEM(args, 1), "write", "O", s);
-  Py_DECREF(s);
-  if (r == nullptr) {
-    return nullptr;
+  PyObject *result = nullptr;
+  if (rc == ENCODE_OK) {
+    result = Py_NewRef(Py_None);
+  } else if (rc == ENCODE_FALLBACK) {
+    result = e.chars_written == 0 ? PyObject_Call(json_dump, args, kwargs)
+                                  : dump_rest(obj, write, kwargs, e.chars_written);
   }
-  Py_DECREF(r);
-  Py_RETURN_NONE;
+  Py_DECREF(write);
+  return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -6686,6 +6967,8 @@ int exec_fastsimdjson(PyObject *module) {
     json_JSONDecodeError = PyObject_GetAttrString(json, "JSONDecodeError");
     json_loads = PyObject_GetAttrString(json, "loads");
     json_dumps = PyObject_GetAttrString(json, "dumps");
+    json_dump = PyObject_GetAttrString(json, "dump");
+    json_JSONEncoder = PyObject_GetAttrString(json, "JSONEncoder");
     PyObject *decoder = PyObject_GetAttrString(json, "_default_decoder");
     if (decoder != nullptr) {
       json_raw_decode = PyObject_GetAttrString(decoder, "raw_decode");
@@ -6698,10 +6981,13 @@ int exec_fastsimdjson(PyObject *module) {
     }
     Py_DECREF(json);
     if (json_JSONDecodeError == nullptr || json_loads == nullptr ||
-        json_dumps == nullptr || json_raw_decode == nullptr || io_open == nullptr) {
+        json_dumps == nullptr || json_dump == nullptr || json_JSONEncoder == nullptr ||
+        json_raw_decode == nullptr || io_open == nullptr) {
       Py_CLEAR(json_JSONDecodeError);
       Py_CLEAR(json_loads);
       Py_CLEAR(json_dumps);
+      Py_CLEAR(json_dump);
+      Py_CLEAR(json_JSONEncoder);
       Py_CLEAR(json_raw_decode);
       Py_CLEAR(io_open);
       return -1;
