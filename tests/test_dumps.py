@@ -258,6 +258,157 @@ def test_dump():
         fastsimdjson.dump(obj)
 
 
+class Writes(io.StringIO):
+    """A file that records the size of each write."""
+
+    def __init__(self):
+        super().__init__()
+        self.sizes = []
+
+    def write(self, s):
+        self.sizes.append(len(s))
+        return super().write(s)
+
+
+def test_dump_streams():
+    # A large document is written in chunks, none much larger than 64 KiB.
+    obj = [{"k": "é" * 50, "n": list(range(20))} for _ in range(20000)]
+    for kw in ({}, {"ensure_ascii": False}, {"indent": 2, "sort_keys": True}):
+        f = Writes()
+        fastsimdjson.dump(obj, f, **kw)
+        assert f.getvalue() == json.dumps(obj, **kw)
+        assert len(f.sizes) > 10
+        assert max(f.sizes) < 80 * 1024
+
+
+def test_dump_streams_dict():
+    # The GIL build walks an exact dict with PyDict_Next and does not copy it.
+    # A list of dicts never takes that path, so this checks the flush between
+    # the dict's own items.
+    obj = {str(i): i for i in range(100000)}
+    nested = {str(i): {"n": i, "s": "x"} for i in range(40000)}
+    for case in (obj, nested):
+        for kw in ({}, {"ensure_ascii": False}, {"indent": 2}):
+            f = Writes()
+            fastsimdjson.dump(case, f, **kw)
+            assert f.getvalue() == json.dumps(case, **kw)
+            assert len(f.sizes) > 10
+            assert max(f.sizes) < 80 * 1024
+
+
+@pytest.mark.parametrize("kw", [{}, {"ensure_ascii": False}, {"indent": 2, "cls": None}])
+def test_dump_fallback_after_writes(kw):
+    # Something only json can encode, after some output is written: json's
+    # encoder writes the rest, and the output is that of json.dump.
+    obj = [list(range(1000)) for _ in range(200)] + ["\ud800 lone surrogate", {1.5: 2}]
+    f = Writes()
+    fastsimdjson.dump(obj, f, **kw)
+    assert len(f.sizes) > 2
+    assert f.getvalue() == json.dumps(obj, **kw)
+
+
+@pytest.mark.parametrize(
+    "tail, kw, exc",
+    [
+        (float("nan"), {"allow_nan": False}, ValueError),
+        (object(), {}, TypeError),
+    ],
+)
+def test_dump_error_after_writes(tail, kw, exc):
+    obj = [list(range(1000)) for _ in range(200)] + [tail]
+    with pytest.raises(exc):
+        fastsimdjson.dump(obj, io.StringIO(), **kw)
+
+
+def test_dump_circular_after_writes():
+    obj = [list(range(1000)) for _ in range(200)]
+    obj.append(obj)
+    with pytest.raises(ValueError, match="Circular"):
+        fastsimdjson.dump(obj, io.StringIO())
+
+
+class Str(str):
+    pass
+
+
+LONG = [
+    "é" * 2000,
+    "€" * 1500 + "a",
+    "\U0001f600" * 1100,
+    "x" * 3000 + "é",
+    "€" * 1500 + '"',  # needs an escape: transcoded
+    "€" * 1500 + "\n",
+    "\ud800" * 1200,  # lone surrogates, kept by json with ensure_ascii=False
+    "😀" * 600,  # a pair, kept as two code points by json
+    "a" * 5000,  # ASCII
+    Str("é" * 2000),
+]
+
+
+@pytest.mark.parametrize("kw", [{"ensure_ascii": False},
+                                {"ensure_ascii": False, "indent": 2},
+                                {"ensure_ascii": False, "separators": (",", ":")},
+                                {}])
+def test_dumps_long_strings(kw):
+    # Long strings that need no escape are not transcoded (ensure_ascii=False).
+    rng = random.Random(7)
+    for _ in range(200):
+        obj = [rng.choice(LONG + ["é", "", 1, None]) for _ in range(rng.randrange(6))]
+        obj.append({rng.choice(LONG): rng.choice(LONG), "k": rng.choice(LONG)})
+        assert fastsimdjson.dumps(obj, **kw) == json.dumps(obj, **kw)
+        assert fastsimdjson.dumps(obj[0], **kw) == json.dumps(obj[0], **kw)
+        f = Writes()
+        fastsimdjson.dump(obj, f, **kw)
+        assert f.getvalue() == json.dumps(obj, **kw)
+
+
+def test_dump_long_strings_stream():
+    obj = [s for _ in range(100) for s in LONG]
+    for kw in ({"ensure_ascii": False}, {}):
+        f = Writes()
+        fastsimdjson.dump(obj, f, **kw)
+        assert f.getvalue() == json.dumps(obj, **kw)
+        assert len(f.sizes) > 10
+        assert max(f.sizes) < 80 * 1024
+
+
+def test_dump_long_strings_fallback():
+    # A fallback after some long strings went out as pieces.
+    obj = [s for _ in range(100) for s in LONG] + [{1.5: "\ud800"}]
+    f = Writes()
+    fastsimdjson.dump(obj, f, ensure_ascii=False)
+    assert f.getvalue() == json.dumps(obj, ensure_ascii=False)
+    obj = obj[:-1] + [float("nan")]
+    assert fastsimdjson.dumps(obj, ensure_ascii=False) == json.dumps(obj, ensure_ascii=False)
+    with pytest.raises(ValueError):
+        fastsimdjson.dumps(obj, ensure_ascii=False, allow_nan=False)
+
+
+def test_dump_write_changes_dict():
+    # fp.write may change the dict being encoded: no crash (the output, as
+    # with json, reflects the changes).
+    obj = {str(i): list(range(1000)) for i in range(200)}
+
+    class Meddler(io.StringIO):
+        def write(self, s):
+            obj.clear()
+            obj.update({"x" + str(i): i for i in range(500)})
+            return super().write(s)
+
+    f = Meddler()
+    fastsimdjson.dump(obj, f)
+    assert f.getvalue().startswith('{"0": [0, 1, 2')
+
+
+def test_dump_write_error():
+    class Full(io.StringIO):
+        def write(self, s):
+            raise OSError("disk full")
+
+    with pytest.raises(OSError, match="disk full"):
+        fastsimdjson.dump([list(range(1000)) for _ in range(200)], Full())
+
+
 # dumpb has the arguments, output and errors of orjson.dumps.
 
 class Hue(enum.Enum):
@@ -555,3 +706,16 @@ def test_dumpb_many_under_mutation():
     finally:
         stop.set()
         t.join()
+
+
+def test_dumps_nested_reuses_buffer():
+    # default calls dumps while the outer dumps holds the thread's buffer;
+    # the buffer is kept between calls and freed by release().
+    def d(o):
+        return fastsimdjson.dumps(["x" * 100000, "é" * 3000])
+
+    for _ in range(3):
+        r = fastsimdjson.dumps(["y" * 200000, object(), object()], default=d)
+        assert r == json.dumps(["y" * 200000, d(0), d(0)])
+    fastsimdjson.release()
+    assert fastsimdjson.dumps([1]) == "[1]"
