@@ -281,6 +281,21 @@ def test_dump_streams():
         assert max(f.sizes) < 80 * 1024
 
 
+def test_dump_streams_dict():
+    # The GIL build walks an exact dict with PyDict_Next and does not copy it.
+    # A list of dicts never takes that path, so this checks the flush between
+    # the dict's own items.
+    obj = {str(i): i for i in range(100000)}
+    nested = {str(i): {"n": i, "s": "x"} for i in range(40000)}
+    for case in (obj, nested):
+        for kw in ({}, {"ensure_ascii": False}, {"indent": 2}):
+            f = Writes()
+            fastsimdjson.dump(case, f, **kw)
+            assert f.getvalue() == json.dumps(case, **kw)
+            assert len(f.sizes) > 10
+            assert max(f.sizes) < 80 * 1024
+
+
 @pytest.mark.parametrize("kw", [{}, {"ensure_ascii": False}, {"indent": 2, "cls": None}])
 def test_dump_fallback_after_writes(kw):
     # Something only json can encode, after some output is written: json's

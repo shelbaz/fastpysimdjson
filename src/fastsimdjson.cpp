@@ -2879,6 +2879,10 @@ template <bool Stream> struct EncoderT {
         Py_INCREF(key);
         Py_INCREF(value);
         rc = encode_item(key, value, first);
+        // Hold key and value across the flush: fp.write may change the dict.
+        if (rc == ENCODE_OK) {
+          rc = maybe_flush();
+        }
         Py_DECREF(key);
         Py_DECREF(value);
         first = false;
