@@ -594,6 +594,19 @@ of the parallel streams (`threads=N`) free theirs; a worker busy with a
 stream of another thread does so when it is done. Views returned by `parse`
 remain valid.
 
+### Type annotations
+
+The package carries type annotations for mypy, pyright and IDEs: a stub-only
+package, `fastsimdjson-stubs` ([PEP 561](https://peps.python.org/pep-0561/)),
+installed with the module. Python never imports it, so it costs nothing when
+your program runs. With `type=T`, `loads`, `load`, `load_file` and
+`loads_many` give the type checker `T` (an iterator of `T` for `loads_many`);
+otherwise a decoded document is `Any`, as with `json.loads`. `parse` returns
+`Any` too, since the root may be an `Object`, an `Array` or a scalar: narrow
+it with `isinstance`. `Object` is a `Mapping[str, Any]` and `Array` a
+`Sequence[Any]`. With `threads=`, `loads_many` and `parse_many` return a
+`list`; without, an iterator.
+
 ## Build and test
 
 Python 3.10 or newer, and a C++17 compiler (clang, GCC or MSVC). The simdjson
@@ -654,7 +667,8 @@ order; `tests/test_lazy.py` checks the views returned by `parse` the same way,
 orjson (output and exceptions; the orjson comparisons are skipped when orjson
 is not installed, and recorded orjson results are checked either way), and
 `tests/test_stream.py` and `tests/test_files.py` cover streams and files, and
-`tests/test_minify.py` covers `minify`. The suite
+`tests/test_minify.py` covers `minify`; `tests/test_stubs.py` checks the type
+annotations with mypy (when it is installed). The suite
 covers scalars, integers past 64 bits, UTF-8 strings at every length from 0 to
 199, the key cache, random documents, rejected input, deep
 nesting, padding at a page boundary, a saturated array count, reference
