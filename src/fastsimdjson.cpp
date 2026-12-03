@@ -191,6 +191,15 @@ struct ThreadParser {
   simdjson::ondemand::parser *od_chunk_parser = nullptr;
   bool od_chunk_parser_busy = false;
   parser *snippet_parser = nullptr;
+  // The buffer of the last dumps (see OutBuf), kept for the next one: a
+  // fresh large allocation is mapped again and faults on every page.
+  char *spare_out = nullptr;
+  size_t spare_out_cap = 0;
+  void free_spare_out() {
+    free(spare_out);
+    spare_out = nullptr;
+    spare_out_cap = 0;
+  }
   void clear_encoded_keys() {
     if (encoded_keys != nullptr) {
       for (size_t i = 0; i < ENCODED_KEY_CACHE_SIZE; i++) {
@@ -215,6 +224,7 @@ struct ThreadParser {
     snippet_parser = nullptr;
     delete spare;
     spare = nullptr;
+    free_spare_out();
     if (caches_can_decref()) {
       clear_cache(key_cache);
       clear_cache(value_cache);
@@ -240,6 +250,7 @@ void release_thread_state() {
   g_thread_parser.snippet_parser = nullptr;
   delete g_thread_parser.spare;
   g_thread_parser.spare = nullptr;
+  g_thread_parser.free_spare_out();
   clear_cache(g_thread_parser.key_cache);
   clear_cache(g_thread_parser.value_cache);
   g_thread_parser.clear_encoded_keys();
@@ -1829,14 +1840,35 @@ struct OutBuf {
   explicit OutBuf(bool b = false) : as_bytes(b) {}
   OutBuf(const OutBuf &) = delete;
   OutBuf &operator=(const OutBuf &) = delete;
+  // A buffer up to this size goes to the thread's spare when it is freed.
+  static constexpr size_t SPARE_MAX = size_t(4) << 20;
   ~OutBuf() {
     if (as_bytes) {
       Py_XDECREF(bytes);
-    } else {
-      free(buf);
+    } else if (buf != nullptr) {
+      ThreadParser &t = g_thread_parser;
+      if (cap <= SPARE_MAX && cap > t.spare_out_cap) {
+        free(t.spare_out);
+        t.spare_out = buf;
+        t.spare_out_cap = cap;
+      } else {
+        free(buf);
+      }
     }
   }
   FSJ_NOINLINE void grow(size_t n) {
+    if (!as_bytes && buf == nullptr && g_thread_parser.spare_out != nullptr) {
+      // Take the thread's spare (another OutBuf of the thread, as in a
+      // nested dumps, starts without it).
+      ThreadParser &t = g_thread_parser;
+      buf = t.spare_out;
+      cap = t.spare_out_cap;
+      t.spare_out = nullptr;
+      t.spare_out_cap = 0;
+      if (len + n + 1 <= cap) {
+        return;
+      }
+    }
     // As orjson: a bytes object of one page, doubled as needed (the sizes
     // matter to glibc, which may move a large buffer at each growth).
     size_t c = cap == 0 ? 4096 - sizeof(PyBytesObject) : cap;
@@ -2378,6 +2410,25 @@ bool detect_avx512() {
   return (b & (1u << 16)) && (b & (1u << 30)) && (b & (1u << 31)); // F, BW, VL
 }
 
+// The n bytes at s (n <= 32), with the escapes in mask m (two or more),
+// written at p, which holds the bytes before the first escape. As
+// escape_block: every escape of the block before the next load. Out of
+// line: its stack buffer would weigh on every call of escape_into_avx512.
+FSJ_NOINLINE char *escape_block32(char *p, const char *s, size_t n, uint32_t m) {
+  char block[64] = {};
+  memcpy(block, s, n);
+  size_t done = 0; // bytes of the block written
+  do {
+    size_t k = size_t(ctz64(m));
+    p += k - done; // the bytes before k are in place
+    p = write_escaped_ascii(p, uint8_t(block[k]));
+    done = k + 1;
+    memcpy(p, block + done, 32); // the rest of the block, speculative
+    m &= m - 1;
+  } while (m != 0);
+  return p + n - done;
+}
+
 __attribute__((target("avx512f,avx512bw,avx512vl"))) FSJ_NOINLINE char *
 escape_into_avx512(char *p, const char *s, size_t len, bool escape_del) {
   const __m256i backslash = _mm256_set1_epi8('\\'), quote = _mm256_set1_epi8('"');
@@ -2393,19 +2444,30 @@ escape_into_avx512(char *p, const char *s, size_t len, bool escape_del) {
       m |= _mm256_cmpeq_epi8_mask(v, del);
     }
     m &= live;
-    if (m == 0) {
+    if (m != 0 && (m & (m - 1)) == 0) {
+      // One escape (the usual case in text): write it, load again after it.
+      size_t k = size_t(ctz64(m));
+      p = write_escaped_ascii(p + k, uint8_t(s[k]));
+      s += k + 1;
+      len -= k + 1;
+      continue;
+    }
+    if (m != 0) {
+      size_t n = full ? 32 : len; // bytes of the block
+      p = escape_block32(p, s, n, m);
       if (!full) {
-        return p + len;
+        return p;
       }
-      p += 32;
       s += 32;
       len -= 32;
       continue;
     }
-    size_t k = size_t(ctz64(m));
-    p = write_escaped_ascii(p + k, uint8_t(s[k]));
-    s += k + 1;
-    len -= k + 1;
+    if (!full) {
+      return p + len;
+    }
+    p += 32;
+    s += 32;
+    len -= 32;
   }
 }
 #endif

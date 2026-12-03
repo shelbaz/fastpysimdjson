@@ -691,3 +691,16 @@ def test_dumpb_many_under_mutation():
     finally:
         stop.set()
         t.join()
+
+
+def test_dumps_nested_reuses_buffer():
+    # default calls dumps while the outer dumps holds the thread's buffer;
+    # the buffer is kept between calls and freed by release().
+    def d(o):
+        return fastsimdjson.dumps(["x" * 100000, "é" * 3000])
+
+    for _ in range(3):
+        r = fastsimdjson.dumps(["y" * 200000, object(), object()], default=d)
+        assert r == json.dumps(["y" * 200000, d(0), d(0)])
+    fastsimdjson.release()
+    assert fastsimdjson.dumps([1]) == "[1]"

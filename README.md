@@ -834,62 +834,63 @@ the 886 MB GH Archive file into dataclasses at 1.82 GB/s on one thread,
 ### `dump` against `json.dump`, python-rapidjson and jsonyx
 
 `dump` writes to the file as it goes, in chunks of about 64 KiB, so the whole
-document is never in memory. Apple M4 Max, Python 3.15.2, python-rapidjson
-1.26, jsonyx 2.6.0 (which has no streaming option yet), a list of a million
-small dicts written to `/dev/null` as compact UTF-8 (`separators=(",", ":")`,
-`ensure_ascii=False`); the memory is the growth of the peak resident size:
+document is never in memory. python-rapidjson 1.26 and jsonyx 2.6.0 (which
+has no streaming option yet), a list of a million small dicts written to
+`/dev/null` as compact UTF-8 (`separators=(",", ":")`, `ensure_ascii=False`);
+the memory is the growth of the peak resident size
+(`python bench_dump.py --memory`):
 
 | writer | time | peak memory |
 | :--- | ---: | ---: |
-| `fastsimdjson.dump` | 165 ms | 8 MiB |
-| `fp.write(fastsimdjson.dumps(obj))` | 176 ms | 261 MiB |
-| `json.dump` | 2311 ms | 8 MiB |
-| `jsonyx.dump` | 279 ms | 186 MiB |
-| `rapidjson.dump(chunk_size=65536)` | 290 ms | 37 MiB |
+| `fastsimdjson.dump` | 199 ms | < 1 MiB |
+| `fp.write(fastsimdjson.dumps(obj))` | 243 ms | 165 MiB |
+| `json.dump` | 3324 ms | < 1 MiB |
+| `jsonyx.dump` | 504 ms | 167 MiB |
+| `rapidjson.dump(chunk_size=65536)` | 446 ms | 30 MiB |
 
 `bench_dump.py` times the cases of
-[issue #19](https://github.com/simdjson/fastpysimdjson/issues/19), on the same
-machine, with the same output for all: each time is relative to the fastest,
-and the fastest time is per character for strings (of 65,536 characters), per
-call for the other values and per item for the large list (262,144 small
-dicts). The single values mostly measure the cost of a call. A long string
-that needs no escape is not transcoded: `dump` passes it to `fp.write` as it
-is (with `ensure_ascii=False`). A control character (`7-bit escape`) becomes
-six bytes: fastsimdjson, json and jsonyx are then about even.
+[issue #19](https://github.com/simdjson/fastpysimdjson/issues/19), with the
+same output for all: each time is relative to the fastest, and the fastest
+time is per character for strings (of 65,536 characters), per call for the
+other values and per item for the large list (262,144 small dicts). The
+single values mostly measure the cost of a call. A long string that needs no
+escape is not transcoded: `dump` passes it to `fp.write` as it is (with
+`ensure_ascii=False`). In a string where every character needs an escape,
+python-rapidjson is up to 10% faster.
 
 | case | json | fastsimdjson | jsonyx | rapidjson | fastest time |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| 7-bit character | 14.56x | 1.00x | 9.16x | 13.03x | 0.06 ns |
-| 8-bit character | 26.43x | 1.00x | 16.74x | 52.05x | 0.04 ns |
-| 11-bit character | 21.81x | 1.00x | 11.16x | 49.60x | 0.05 ns |
-| 16-bit character | 22.63x | 1.00x | 11.62x | 53.92x | 0.05 ns |
-| 21-bit character | 20.32x | 1.00x | 6.51x | 38.28x | 0.10 ns |
-| 7-in-16-bit character | 20.95x | 1.00x | 10.14x | 50.34x | 0.06 ns |
-| 7-in-32-bit character | 20.83x | 1.00x | 6.42x | 31.98x | 0.10 ns |
-| 11-in-32-bit character | 21.21x | 1.00x | 6.49x | 25.61x | 0.10 ns |
-| 16-in-32-bit character | 20.37x | 1.00x | 6.29x | 27.92x | 0.10 ns |
-| double quote escape | 2.21x | 1.00x | 1.98x | 4.57x | 0.66 ns |
-| backslash escape | 1.44x | 1.00x | 1.99x | 4.54x | 0.66 ns |
-| character escape | 1.77x | 1.00x | 1.66x | 4.50x | 0.67 ns |
-| 7-bit escape | 1.04x | 1.11x | 1.00x | 4.03x | 1.43 ns |
-| null | 5.18x | 1.00x | 4.98x | 2.10x | 194.74 ns |
-| boolean | 5.12x | 1.00x | 5.04x | 2.11x | 198.29 ns |
-| empty string | 5.22x | 1.00x | 5.12x | 2.16x | 193.95 ns |
-| fixed-point float | 5.52x | 1.00x | 5.19x | 2.51x | 216.00 ns |
-| scientific float | 6.13x | 1.00x | 5.56x | 2.94x | 212.22 ns |
-| minimum float | 6.33x | 1.00x | 5.71x | 3.07x | 216.26 ns |
-| maximum float | 8.71x | 1.00x | 8.16x | 5.66x | 222.12 ns |
-| 32-bit (+) integer | 5.31x | 1.00x | 5.00x | 2.23x | 200.44 ns |
-| 32-bit (-) integer | 5.30x | 1.00x | 4.93x | 2.21x | 202.60 ns |
-| 64-bit (+) integer | 5.13x | 1.00x | 4.82x | 2.36x | 209.00 ns |
-| 64-bit (-) integer | 5.29x | 1.00x | 4.92x | 2.35x | 204.31 ns |
-| >64-bit (+) integer | 4.61x | 1.00x | 4.28x | 2.02x | 234.50 ns |
-| >64-bit (-) integer | 4.63x | 1.00x | 4.35x | 2.07x | 232.52 ns |
-| empty list | 5.50x | 1.00x | 4.75x | 2.26x | 207.51 ns |
-| non-empty list | 6.74x | 1.00x | 4.75x | 2.35x | 213.32 ns |
-| empty dictionary | 5.76x | 1.00x | 4.86x | 2.34x | 204.54 ns |
-| non-empty dictionary | 6.67x | 1.00x | 4.36x | 2.19x | 235.70 ns |
-| large list | 20.38x | 1.00x | 1.82x | 1.87x | 43.41 ns |
+| 7-bit character | 12.12x | 1.00x | 5.73x | 7.50x | 0.14 ns |
+| 8-bit character | 14.41x | 1.00x | 6.83x | 35.88x | 0.12 ns |
+| 11-bit character | 7.20x | 1.00x | 3.58x | 18.35x | 0.23 ns |
+| 16-bit character | 7.21x | 1.00x | 3.58x | 28.12x | 0.23 ns |
+| 21-bit character | 4.41x | 1.00x | 4.91x | 18.92x | 0.42 ns |
+| 7-in-16-bit character | 7.23x | 1.00x | 3.58x | 10.02x | 0.23 ns |
+| 7-in-32-bit character | 4.54x | 1.00x | 5.07x | 5.67x | 0.41 ns |
+| 11-in-32-bit character | 4.51x | 1.00x | 5.04x | 9.55x | 0.41 ns |
+| 16-in-32-bit character | 4.49x | 1.00x | 5.01x | 15.04x | 0.42 ns |
+| double quote escape | 1.22x | 1.08x | 1.60x | 1.00x | 1.42 ns |
+| backslash escape | 1.22x | 1.07x | 1.04x | 1.00x | 1.44 ns |
+| character escape | 1.66x | 1.10x | 1.64x | 1.00x | 1.40 ns |
+| 7-bit escape | 1.21x | 1.00x | 2.83x | 4.08x | 1.80 ns |
+| null | 7.91x | 1.00x | 5.43x | 2.31x | 296.41 ns |
+| boolean | 8.10x | 1.00x | 5.62x | 2.32x | 285.32 ns |
+| empty string | 7.70x | 1.00x | 5.37x | 2.21x | 302.71 ns |
+| fixed-point float | 8.44x | 1.00x | 5.69x | 2.70x | 313.05 ns |
+| scientific float | 8.84x | 1.00x | 6.17x | 3.14x | 310.86 ns |
+| minimum float | 9.52x | 1.00x | 6.65x | 3.50x | 305.52 ns |
+| maximum float | 12.40x | 1.00x | 9.61x | 6.64x | 310.55 ns |
+| 32-bit (+) integer | 8.12x | 1.00x | 5.58x | 2.45x | 295.65 ns |
+| 32-bit (-) integer | 7.81x | 1.00x | 5.35x | 2.37x | 307.75 ns |
+| 64-bit (+) integer | 7.78x | 1.00x | 5.38x | 2.48x | 310.47 ns |
+| 64-bit (-) integer | 7.67x | 1.00x | 5.28x | 2.38x | 315.15 ns |
+| >64-bit (+) integer | 6.62x | 1.00x | 4.59x | 2.06x | 365.03 ns |
+| >64-bit (-) integer | 6.61x | 1.00x | 4.56x | 2.05x | 366.28 ns |
+| empty list | 7.86x | 1.00x | 4.96x | 2.13x | 326.47 ns |
+| non-empty list | 9.25x | 1.00x | 4.89x | 2.18x | 340.98 ns |
+| empty dictionary | 8.31x | 1.00x | 5.18x | 2.22x | 316.44 ns |
+| non-empty dictionary | 9.21x | 1.00x | 4.83x | 2.14x | 361.52 ns |
+| large list | 22.12x | 1.00x | 2.57x | 2.31x | 54.02 ns |
 
 ### `dumpb` against orjson and msgspec
 

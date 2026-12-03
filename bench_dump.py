@@ -13,9 +13,16 @@ gets its own copy of a string (an encoder may cache the UTF-8 form of a str).
 
 Prints a Markdown table: the time of each encoder relative to the fastest,
 and the fastest time.
+
+With --memory, writes a list of a million small dicts to /dev/null with each
+writer, in its own process, and prints the best time of three and the growth
+of the peak resident size (the first call).
 """
 import gc
 import json
+import os
+import resource
+import subprocess
 import sys
 import time
 
@@ -162,5 +169,60 @@ def main():
               + f" | {low:.2f} ns |", flush=True)
 
 
+MEMORY_WRITERS = [
+    "fastsimdjson.dump",
+    "fp.write(fastsimdjson.dumps(obj))",
+    "json.dump",
+    "jsonyx.dump",
+    "rapidjson.dump(chunk_size=65536)",
+]
+
+
+def peak_rss():
+    r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return r if sys.platform == "darwin" else r * 1024  # bytes on macOS, KiB elsewhere
+
+
+def memory_one(writer):
+    obj = [{"name": "élément %d" % i, "vals": [i * 0.5, i, None, True], "tag": "abc" * 5}
+           for i in range(1_000_000)]
+    base = peak_rss()
+    ft = open(os.devnull, "w", encoding="utf-8")
+    fb = open(os.devnull, "wb")
+    fn = {
+        "fastsimdjson.dump": lambda: fastsimdjson.dump(obj, ft, **KW),
+        "fp.write(fastsimdjson.dumps(obj))": lambda: ft.write(fastsimdjson.dumps(obj, **KW)),
+        "json.dump": lambda: json.dump(obj, ft, **KW),
+        "jsonyx.dump": lambda: jsonyx.dump(obj, ft, end="", **KW),
+        "rapidjson.dump(chunk_size=65536)":
+            lambda: rapidjson.dump(obj, fb, ensure_ascii=ASCII, chunk_size=65536),
+    }[writer]
+    fn()
+    peak = peak_rss()
+    times = []
+    for _ in range(3):
+        t0 = time.perf_counter()
+        fn()
+        times.append(time.perf_counter() - t0)
+    mib = (peak - base) / 2**20
+    mem = f"{mib:.0f} MiB" if mib >= 1 else "< 1 MiB"
+    print(f"| `{writer}` | {min(times) * 1000:.0f} ms | {mem} |")
+
+
+def memory():
+    print("| writer | time | peak memory |")
+    print("| :--- | ---: | ---: |", flush=True)
+    for w in MEMORY_WRITERS:
+        if (w.startswith("jsonyx") and not jsonyx) or (w.startswith("rapidjson") and not rapidjson):
+            continue
+        args = [sys.executable, __file__, "--memory-one", w] + ["--ascii"] * ASCII
+        subprocess.run(args, check=True)
+
+
 if __name__ == "__main__":
-    main()
+    if "--memory-one" in sys.argv:
+        memory_one(sys.argv[sys.argv.index("--memory-one") + 1])
+    elif "--memory" in sys.argv:
+        memory()
+    else:
+        main()
