@@ -6919,7 +6919,7 @@ PyMethodDef methods[] = {
      "enum, container, union, literal or scalar type), the document as an instance of the "
      "type, checked: ValidationError otherwise."},
     {"minify", minify, METH_O,
-     "minify(data)\n--\n\n"
+     "minify(data, /)\n--\n\n"
      "Remove insignificant whitespace from JSON and return bytes. "
      "Does not parse or validate the document. An unterminated string raises JSONDecodeError."},
     {"dumps", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(dumps)),
@@ -6938,7 +6938,8 @@ PyMethodDef methods[] = {
     {"load_file", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(load_file)),
      METH_FASTCALL | METH_KEYWORDS,
      "load_file(path, /, *, type=None)\n--\n\nDeserialize the JSON file at path, like loads."},
-    {"parse_file", parse_file, METH_O, "Parse the JSON file at path lazily, like parse."},
+    {"parse_file", parse_file, METH_O,
+     "parse_file(path, /)\n--\n\nParse the JSON file at path lazily, like parse."},
     {"loads_many", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(loads_many)),
      METH_VARARGS | METH_KEYWORDS,
      "Iterate over the JSON documents of data (NDJSON, JSON Lines, ...), like loads; "
@@ -6989,6 +6990,7 @@ PyMethodDef methods[] = {
      "drop_none=False): the list of fn(doc) for the documents of data, with fn called in "
      "the threads; with drop_none, the results that are None are left out."},
     {"parse", parse, METH_O,
+     "parse(data, /)\n--\n\n"
      "Parse JSON lazily: objects and arrays are returned as read-only views "
      "(Object, Array) whose values are converted on access."},
     {"release", release, METH_NOARGS,

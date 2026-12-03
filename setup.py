@@ -32,4 +32,9 @@ class BuildExt(build_ext):
         super().build_extensions()
 
 
-setup(ext_modules=[ext], cmdclass={"build_ext": BuildExt})
+# src/fastsimdjson-stubs: the type information (PEP 561), a stub-only package
+# that type checkers read and Python never imports. (With package_dir, an
+# in-place build still puts the extension in src/.)
+setup(ext_modules=[ext], cmdclass={"build_ext": BuildExt},
+      packages=["fastsimdjson-stubs"], package_dir={"": "src"},
+      package_data={"fastsimdjson-stubs": ["__init__.pyi"]})

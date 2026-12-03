@@ -34,7 +34,7 @@ Repository = "https://github.com/simdjson/fastpysimdjson"
 Issues = "https://github.com/simdjson/fastpysimdjson/issues"
 
 [project.optional-dependencies]
-test = ["pytest", "msgpack", "typing_extensions"]
+test = ["pytest", "msgpack", "typing_extensions", "mypy"]
 bench = ["orjson", "jiter", "msgspec", "pydantic", "cattrs", "pysimdjson", "cysimdjson", "pyarrow", "polars", "duckdb", "msgpack", "ormsgpack", "python-rapidjson", "jsonyx"]
 
 [tool.cibuildwheel]
