@@ -245,14 +245,14 @@ arrow_write(32, (9.5, 1.5, 4.9), (4.6, 1.0, 1.2))
 
 # JSON to MessagePack and back: bench_msgpack.py, bytes in, bytes out, on one
 # core (the others decode, then encode).
-META_MSGPACK = ("fastsimdjson 2.0.1  ·  msgpack 1.2  ·  orjson 3.13  ·  ormsgpack 1.13  ·  "
+META_MSGPACK = ("fastsimdjson 2.1.0  ·  msgpack 1.2  ·  orjson 3.13  ·  ormsgpack 1.13  ·  "
                 "msgspec 0.22  ·  Python 3.14  ·  Xeon Gold 6548N")
 
 chart("perf_msgpack_encode",
       "JSON to MessagePack in Python",
       "the 22 files of simdjson-data, from JSON bytes to MessagePack bytes (geometric mean)",
       META_MSGPACK,
-      [("fastsimdjson", "json_to_msgpack", 1.67, True),
+      [("fastsimdjson", "json_to_msgpack", 1.85, True),
        ("orjson + ormsgpack", "ormsgpack.packb(orjson.loads(s))", 0.46, False),
        ("msgspec", "msgpack.encode(json.decode(s))", 0.42, False),
        ("fastsimdjson + msgpack", "msgpack.packb(fastsimdjson.loads(s))", 0.34, False),
@@ -264,7 +264,7 @@ chart("perf_msgpack_decode",
       "MessagePack to JSON in Python",
       "the 22 files of simdjson-data, from MessagePack bytes to JSON bytes (geometric mean)",
       META_MSGPACK,
-      [("fastsimdjson", "msgpack_to_json", 1.43, True),
+      [("fastsimdjson", "msgpack_to_json", 1.47, True),
        ("ormsgpack + orjson", "orjson.dumps(ormsgpack.unpackb(b))", 0.34, False),
        ("msgspec", "json.encode(msgpack.decode(b))", 0.32, False),
        ("msgpack + fastsimdjson", "fastsimdjson.dumpb(msgpack.unpackb(b))", 0.26, False),
@@ -277,10 +277,10 @@ grouped_chart("perf_msgpack_ndjson",
               "GH Archive (886 MB, 304,929 events), on several threads",
               META_MSGPACK,
               [("NDJSON to MessagePack",
-                [("fastsimdjson", "64 threads", 22.2, True),
+                [("fastsimdjson", "64 threads", 22.4, True),
                  ("fastsimdjson", "32 threads", 16.1, True),
-                 ("fastsimdjson", "8 threads", 8.7, True),
-                 ("fastsimdjson", "one thread", 1.32, True),
+                 ("fastsimdjson", "8 threads", 8.9, True),
+                 ("fastsimdjson", "one thread", 1.37, True),
                  ("orjson + ormsgpack", "each document, one thread", 0.36, False)]),
                ("MessagePack to NDJSON",
                 [("fastsimdjson", "8 threads", 6.0, True),
@@ -308,7 +308,7 @@ def summary_chart(name, title, subtitle, meta, rows, kind="summary", left=0.33):
         for y, (task, call, speedup, alternative) in zip(list(range(n))[::-1], rows):
             ax.barh(y + 0.19, speedup, height=0.34, color=c["ours"], zorder=3)
             ax.barh(y - 0.19, 1, height=0.34, color=c["bar"], zorder=3)
-            ax.text(speedup + vmax * 0.012, y + 0.19, f"{speedup:g}×", va="center", ha="left",
+            ax.text(speedup + vmax * 0.012, y + 0.19, f"{speedup:.1f}×", va="center", ha="left",
                     fontsize=15, fontweight="bold", color=c["value_ours"], zorder=4)
             ax.text(1 + vmax * 0.012, y - 0.19, alternative, va="center", ha="left",
                     fontsize=12, color=c["value"], zorder=4)
@@ -340,10 +340,10 @@ def summary_chart(name, title, subtitle, meta, rows, kind="summary", left=0.33):
 summary_chart("perf_summary",
               "fastsimdjson against the competition",
               "speed on one core, relative to a fast Python alternative for each task (1×)",
-              "fastsimdjson 2.0.1  ·  Python 3.14.10  ·  GCC 16.2  ·  Intel Xeon Gold 6548N",
+              "fastsimdjson 2.1.0  ·  Python 3.14.10  ·  GCC 16.2  ·  Intel Xeon Gold 6548N",
               [("Python objects to JSON str", "dumps, same str as json.dumps", 4.3, "json.dumps"),
                ("MessagePack to JSON", "msgpack_to_json", 4.2, "ormsgpack + orjson"),
-               ("JSON to MessagePack", "json_to_msgpack", 3.6, "orjson + ormsgpack"),
+               ("JSON to MessagePack", "json_to_msgpack", 4.0, "orjson + ormsgpack"),
                ("NDJSON to Arrow", "loads_arrow, GH Archive", 3.6, "polars"),
                ("Arrow to NDJSON", "dumpb_arrow, GH Archive", 2.4, "polars"),
                ("A few fields of a document", "parse (lazy)", 2.2, "msgspec, typed Struct"),
