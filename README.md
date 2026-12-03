@@ -612,7 +612,7 @@ it with `isinstance`. `Object` is a `Mapping[str, Any]` and `Array` a
 Python 3.10 or newer, and a C++17 compiler (clang, GCC or MSVC). The simdjson
 5.4.0 and simdutf 9.2.1 amalgamations, simdjson_arrow 0.1.6 (NDJSON to Arrow
 and back: `simdjson_arrow.h` and `simdjson_arrow.cpp`) and simdjson_msgpack
-0.1.2 (JSON to MessagePack and back: `simdjson_msgpack.h` and
+0.1.3 (JSON to MessagePack and back: `simdjson_msgpack.h` and
 `simdjson_msgpack.cpp`), both under the Apache-2.0 license, are already in
 `vendor/`. simdjson_arrow includes zmij 1.2 (shortest float formatting, MIT
 license), which simdjson_msgpack, `dumps` and `dumpb` also use
