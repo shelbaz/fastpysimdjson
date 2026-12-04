@@ -13,7 +13,7 @@ fastsimdjson is often two to four times faster than the alternatives:
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_summary_dark.png">
-  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_summary.png" width="80%" alt="fastsimdjson against the competition, speed on one core relative to a fast alternative: Python objects to JSON str, 4.3 times json.dumps; MessagePack to JSON, 4.2 times ormsgpack with orjson; JSON to MessagePack, 3.6 times orjson with ormsgpack; NDJSON to Arrow, 3.6 times polars; Arrow to NDJSON, 2.4 times polars; a few fields of a document, 2.2 times msgspec; JSON to Python objects, 1.3 times orjson">
+  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_summary.png" width="80%" alt="fastsimdjson against the competition, speed on one core relative to a fast alternative: Python objects to JSON str, 4.3 times json.dumps; MessagePack to JSON, 4.2 times ormsgpack with orjson; JSON to MessagePack, 4.0 times orjson with ormsgpack; NDJSON to Arrow, 3.6 times polars; Arrow to NDJSON, 2.4 times polars; a few fields of a document, 2.2 times msgspec; JSON to Python objects, 1.3 times orjson">
 </picture>
 
 Against the standard `json` module, `loads` is 3.5 times faster and `parse`
@@ -594,12 +594,25 @@ of the parallel streams (`threads=N`) free theirs; a worker busy with a
 stream of another thread does so when it is done. Views returned by `parse`
 remain valid.
 
+### Type annotations
+
+The package carries type annotations for mypy, pyright and IDEs: a stub-only
+package, `fastsimdjson-stubs` ([PEP 561](https://peps.python.org/pep-0561/)),
+installed with the module. Python never imports it, so it costs nothing when
+your program runs. With `type=T`, `loads`, `load`, `load_file` and
+`loads_many` give the type checker `T` (an iterator of `T` for `loads_many`);
+otherwise a decoded document is `Any`, as with `json.loads`. `parse` returns
+`Any` too, since the root may be an `Object`, an `Array` or a scalar: narrow
+it with `isinstance`. `Object` is a `Mapping[str, Any]` and `Array` a
+`Sequence[Any]`. With `threads=`, `loads_many` and `parse_many` return a
+`list`; without, an iterator.
+
 ## Build and test
 
 Python 3.10 or newer, and a C++17 compiler (clang, GCC or MSVC). The simdjson
-5.1.1 and simdutf 9.2.1 amalgamations, simdjson_arrow 0.1.5 (NDJSON to Arrow
+5.4.0 and simdutf 9.2.1 amalgamations, simdjson_arrow 0.1.6 (NDJSON to Arrow
 and back: `simdjson_arrow.h` and `simdjson_arrow.cpp`) and simdjson_msgpack
-0.1.1 (JSON to MessagePack and back: `simdjson_msgpack.h` and
+0.1.3 (JSON to MessagePack and back: `simdjson_msgpack.h` and
 `simdjson_msgpack.cpp`), both under the Apache-2.0 license, are already in
 `vendor/`. simdjson_arrow includes zmij 1.2 (shortest float formatting, MIT
 license), which simdjson_msgpack, `dumps` and `dumpb` also use
@@ -654,7 +667,8 @@ order; `tests/test_lazy.py` checks the views returned by `parse` the same way,
 orjson (output and exceptions; the orjson comparisons are skipped when orjson
 is not installed, and recorded orjson results are checked either way), and
 `tests/test_stream.py` and `tests/test_files.py` cover streams and files, and
-`tests/test_minify.py` covers `minify`. The suite
+`tests/test_minify.py` covers `minify`; `tests/test_stubs.py` checks the type
+annotations with mypy (when it is installed). The suite
 covers scalars, integers past 64 bits, UTF-8 strings at every length from 0 to
 199, the key cache, random documents, rejected input, deep
 nesting, padding at a page boundary, a saturated array count, reference
@@ -1033,17 +1047,17 @@ Python, which decode into Python objects, then encode them:
 `ormsgpack.packb(orjson.loads(s))`, `msgspec.msgpack.encode(msgspec.json.decode(s))`
 and so on. The 22 files of simdjson-data, geometric means of the speeds, in
 GB/s of JSON (read when writing MessagePack, written when writing JSON).
-Python 3.14.10, msgpack 1.2, orjson 3.13, ormsgpack 1.13, msgspec 0.22, Intel
+Python 3.14.10, fastsimdjson 2.1.0, msgpack 1.2, orjson 3.13, ormsgpack 1.13, msgspec 0.22, Intel
 Xeon Gold 6548N, one core.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_msgpack_encode_dark.png">
-  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_msgpack_encode.png" width="80%" alt="JSON to MessagePack in Python, geometric mean over the 22 files of simdjson-data: fastsimdjson json_to_msgpack 1.67 GB/s, orjson with ormsgpack 0.46, msgspec 0.42, fastsimdjson loads with msgpack 0.34, orjson with msgpack 0.32, json with msgpack 0.17">
+  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_msgpack_encode.png" width="80%" alt="JSON to MessagePack in Python, geometric mean over the 22 files of simdjson-data: fastsimdjson json_to_msgpack 1.85 GB/s, orjson with ormsgpack 0.46, msgspec 0.42, fastsimdjson loads with msgpack 0.34, orjson with msgpack 0.32, json with msgpack 0.17">
 </picture>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_msgpack_decode_dark.png">
-  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_msgpack_decode.png" width="80%" alt="MessagePack to JSON in Python, geometric mean over the 22 files of simdjson-data: fastsimdjson msgpack_to_json 1.43 GB/s, ormsgpack with orjson 0.34, msgspec 0.32, msgpack with fastsimdjson dumpb 0.26, msgpack with orjson 0.26, msgpack with json 0.10">
+  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_msgpack_decode.png" width="80%" alt="MessagePack to JSON in Python, geometric mean over the 22 files of simdjson-data: fastsimdjson msgpack_to_json 1.47 GB/s, ormsgpack with orjson 0.34, msgspec 0.32, msgpack with fastsimdjson dumpb 0.26, msgpack with orjson 0.26, msgpack with json 0.10">
 </picture>
 
 Streams: the 304,929 events of an hour of GH Archive (886 MB of NDJSON), with
@@ -1055,12 +1069,12 @@ sockets):
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_msgpack_ndjson_dark.png">
-  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_msgpack_ndjson.png" width="80%" alt="GH Archive NDJSON to MessagePack: fastsimdjson 22.2 GB/s on 64 threads, 16.1 on 32, 8.7 on 8, 1.32 on one thread, orjson with ormsgpack 0.36 on one thread; MessagePack to NDJSON: fastsimdjson 6.0 GB/s on 8 threads, 1.51 on one thread, msgpack with orjson 0.25">
+  <img src="https://raw.githubusercontent.com/simdjson/fastpysimdjson/main/doc/perf_msgpack_ndjson.png" width="80%" alt="GH Archive NDJSON to MessagePack: fastsimdjson 22.4 GB/s on 64 threads, 16.1 on 32, 8.9 on 8, 1.37 on one thread, orjson with ormsgpack 0.36 on one thread; MessagePack to NDJSON: fastsimdjson 6.0 GB/s on 8 threads, 1.51 on one thread, msgpack with orjson 0.25">
 </picture>
 
 | threads | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| NDJSON to MessagePack | 1.32 | 2.45 | 4.8 | 8.7 | 14.1 | 16.1 | 22.2 |
+| NDJSON to MessagePack | 1.37 | 2.53 | 4.9 | 8.9 | 14.4 | 16.1 | 22.4 |
 | MessagePack to NDJSON | 1.51 | 2.27 | 4.4 | 6.0 | 6.0 | 6.0 | 5.9 |
 
 MessagePack to NDJSON stops scaling at about eight threads: one thread must

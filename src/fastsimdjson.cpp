@@ -4230,7 +4230,17 @@ bool stream_start(StreamObject *s, size_t at) {
 // thread frees them later: with glibc's malloc, the threads' heaps grew and
 // shrank at every call, and the system calls doing it are serialized.
 // PyMem_Malloc is mimalloc on free-threaded builds, without this problem.
-// The document's buffers are not its own: free_copy releases them first.
+// The document's buffers come from in_block, which hands out parts of the
+// block and frees nothing: free_copy then frees the block.
+thread_local char *in_block_next = nullptr;
+void *in_block_allocate(void *, size_t size) noexcept {
+  void *p = in_block_next;
+  in_block_next += size;
+  return p;
+}
+void in_block_deallocate(void *, void *, size_t) noexcept {}
+const simdjson::buffer_allocator in_block = {in_block_allocate, in_block_deallocate, nullptr};
+
 document *copy_document(const document &src) {
   const uint64_t *tape = src.tape.get();
   // The root entry holds the index just past the last tape entry.
@@ -4255,20 +4265,18 @@ document *copy_document(const document &src) {
     return nullptr;
   }
   document *d = new (block) document();
-  uint64_t *t = reinterpret_cast<uint64_t *>(block + head);
-  uint8_t *str = reinterpret_cast<uint8_t *>(block + head + tape_bytes);
-  memcpy(t, tape, tape_bytes);
+  in_block_next = block + head;
+  (void)d->tape.allocate(n, &in_block); // cannot fail
+  (void)d->string_buf.allocate(strings + simdjson::SIMDJSON_PADDING, &in_block);
+  uint8_t *str = d->string_buf.get();
+  memcpy(d->tape.get(), tape, tape_bytes);
   memcpy(str, src.string_buf.get(), strings);
   memset(str + strings, 0, simdjson::SIMDJSON_PADDING);
-  d->tape.reset(t);
-  d->string_buf.reset(str);
   return d;
 }
 
 void free_copy(document *d) {
-  (void)d->tape.release(); // in the block, not allocated with new[]
-  (void)d->string_buf.release();
-  d->~document();
+  d->~document(); // in_block frees nothing
   PyMem_Free(d);
 }
 
@@ -6911,7 +6919,7 @@ PyMethodDef methods[] = {
      "enum, container, union, literal or scalar type), the document as an instance of the "
      "type, checked: ValidationError otherwise."},
     {"minify", minify, METH_O,
-     "minify(data)\n--\n\n"
+     "minify(data, /)\n--\n\n"
      "Remove insignificant whitespace from JSON and return bytes. "
      "Does not parse or validate the document. An unterminated string raises JSONDecodeError."},
     {"dumps", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(dumps)),
@@ -6930,7 +6938,8 @@ PyMethodDef methods[] = {
     {"load_file", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(load_file)),
      METH_FASTCALL | METH_KEYWORDS,
      "load_file(path, /, *, type=None)\n--\n\nDeserialize the JSON file at path, like loads."},
-    {"parse_file", parse_file, METH_O, "Parse the JSON file at path lazily, like parse."},
+    {"parse_file", parse_file, METH_O,
+     "parse_file(path, /)\n--\n\nParse the JSON file at path lazily, like parse."},
     {"loads_many", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(loads_many)),
      METH_VARARGS | METH_KEYWORDS,
      "Iterate over the JSON documents of data (NDJSON, JSON Lines, ...), like loads; "
@@ -6981,6 +6990,7 @@ PyMethodDef methods[] = {
      "drop_none=False): the list of fn(doc) for the documents of data, with fn called in "
      "the threads; with drop_none, the results that are None are left out."},
     {"parse", parse, METH_O,
+     "parse(data, /)\n--\n\n"
      "Parse JSON lazily: objects and arrays are returned as read-only views "
      "(Object, Array) whose values are converted on access."},
     {"release", release, METH_NOARGS,
