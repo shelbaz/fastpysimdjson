@@ -2494,6 +2494,10 @@ template <class T> bool wide_needs_escape(const T *d, size_t n) {
   }
   return bad;
 }
+// The same for an ASCII str, where json with ensure_ascii also escapes DEL.
+inline bool ascii_str_needs_escape(const uint8_t *d, size_t n, bool escape_del) {
+  return wide_needs_escape(d, n) || (escape_del && memchr(d, 0x7F, n) != nullptr);
+}
 inline bool wide_needs_escape(int kind, const void *data, size_t n) {
   return kind == PyUnicode_1BYTE_KIND   ? wide_needs_escape(static_cast<const uint8_t *>(data), n)
          : kind == PyUnicode_2BYTE_KIND ? wide_needs_escape(static_cast<const uint16_t *>(data), n)
@@ -2522,13 +2526,16 @@ template <bool Stream> struct EncoderT {
   PyObject *write = nullptr;   // borrowed
   size_t chars_written = 0;    // characters passed to write so far
 
-  // With str output (dumps and dump) and ensure_ascii=False, a long str
-  // that needs no escape is not transcoded to UTF-8 and back: the output is
-  // a list of pieces, the str itself between the text before and after it
-  // (decoded from the buffer). dumps joins them, dump writes them.
+  // With str output (dumps and dump), a long str that needs no escape (an
+  // ASCII one, or any with ensure_ascii=False) is not copied, nor transcoded
+  // to UTF-8 and back: the output is a list of pieces, the str itself
+  // between the text before and after it (decoded from the buffer). dumps
+  // joins them, dump writes them.
   bool str_pieces = false;
   std::vector<PyObject *> pieces; // new references
   static constexpr size_t PIECE_MIN = 1024; // characters
+  // An ASCII str is copied, not transcoded: worth a piece when longer.
+  static constexpr size_t ASCII_PIECE_MIN = 2 * PIECE_MIN;
 
   EncoderT() = default;
   EncoderT(const EncoderT &) = delete;
@@ -2677,7 +2684,8 @@ template <bool Stream> struct EncoderT {
   // weigh on encode_str). NOT_A_PIECE when it needs an escape.
   static constexpr int NOT_A_PIECE = 2;
   FSJ_NOINLINE int encode_str_piece(PyObject *s, int kind, const void *data, size_t len) {
-    if (wide_needs_escape(kind, data, len)) {
+    if (PyUnicode_IS_ASCII(s) ? ascii_str_needs_escape(static_cast<const uint8_t *>(data), len, ensure_ascii)
+                              : wide_needs_escape(kind, data, len)) {
       return NOT_A_PIECE;
     }
     out.push_back('"');
@@ -2695,6 +2703,12 @@ template <bool Stream> struct EncoderT {
   FSJ_NOINLINE int encode_str(PyObject *s) {
     size_t len = size_t(PyUnicode_GET_LENGTH(s));
     if (PyUnicode_IS_ASCII(s)) {
+      if (str_pieces && len >= ASCII_PIECE_MIN && PyUnicode_CheckExact(s)) {
+        int rc = encode_str_piece(s, PyUnicode_1BYTE_KIND, PyUnicode_DATA(s), len);
+        if (rc != NOT_A_PIECE) {
+          return rc;
+        }
+      }
       char *p = out.reserve(6 * len + 34);
       *p++ = '"';
       p = escape_into_wide(p, static_cast<const char *>(PyUnicode_DATA(s)), len, ensure_ascii);
@@ -3092,7 +3106,7 @@ PyObject *dumps(PyObject *, PyObject *args, PyObject *kwargs) {
   if (PyTuple_GET_SIZE(args) != 1 || !configure(e, kwargs, &error)) {
     return error ? nullptr : PyObject_Call(json_dumps, args, kwargs);
   }
-  e.str_pieces = !e.ensure_ascii;
+  e.str_pieces = true;
   int rc;
   try {
     rc = e.encode(PyTuple_GET_ITEM(args, 0));
@@ -3995,7 +4009,7 @@ PyObject *dump(PyObject *, PyObject *args, PyObject *kwargs) {
   }
   e.write = write;
   e.flush_at = e.flush_limit = DUMP_CHUNK;
-  e.str_pieces = !e.ensure_ascii;
+  e.str_pieces = true;
   int rc;
   try {
     rc = e.encode(obj);
