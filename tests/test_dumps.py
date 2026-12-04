@@ -341,6 +341,9 @@ LONG = [
     "\ud800" * 1200,  # lone surrogates, kept by json with ensure_ascii=False
     "😀" * 600,  # a pair, kept as two code points by json
     "a" * 5000,  # ASCII
+    "a" * 3000 + "\x7f",  # DEL: escaped with ensure_ascii only
+    "a" * 3000 + '"',  # ASCII that needs an escape
+    "a" * 3000 + "\x1f",
     Str("é" * 2000),
 ]
 
@@ -370,6 +373,31 @@ def test_dump_long_strings_stream():
         assert f.getvalue() == json.dumps(obj, **kw)
         assert len(f.sizes) > 10
         assert max(f.sizes) < 80 * 1024
+
+
+class Chunks:
+    def __init__(self):
+        self.chunks = []
+
+    def write(self, s):
+        self.chunks.append(s)
+
+
+@pytest.mark.parametrize("kw", [{}, {"ensure_ascii": False}, {"separators": (",", ":")}])
+def test_dump_long_ascii_string_not_copied(kw):
+    # A long ASCII str that needs no escape is written as is (issue #22).
+    s = "\u0020" * 100_000
+    f = Chunks()
+    fastsimdjson.dump([s], f, **kw)
+    assert "".join(f.chunks) == json.dumps([s], **kw)
+    assert any(c is s for c in f.chunks)
+    assert fastsimdjson.dumps([s, s], **kw) == json.dumps([s, s], **kw)
+    # DEL needs an escape with ensure_ascii.
+    t = s + "\x7f"
+    f = Chunks()
+    fastsimdjson.dump(t, f, **kw)
+    assert "".join(f.chunks) == json.dumps(t, **kw)
+    assert any(c is t for c in f.chunks) == (kw.get("ensure_ascii") is False)
 
 
 def test_dump_long_strings_fallback():
