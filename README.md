@@ -40,6 +40,9 @@ Against the standard `json` module, `loads` is 3.5 times faster and `parse`
   `msgpack_to_json` convert directly, without building Python objects.
 * **Minify without parsing.** `minify` strips insignificant whitespace
   and returns `bytes`, without building Python objects.
+* **Compressed input.** gzip and zstd are recognized and decompressed
+  without a setting. zstd files made of many frames decompress on many
+  threads.
 * **Everywhere.** No dependencies; wheels for Linux (x64 and ARM), macOS
   (Intel and Apple silicon) and Windows, Python 3.10 to 3.15, including
   free-threaded Python, and for Pyodide (WebAssembly).
@@ -302,6 +305,111 @@ view = fastsimdjson.parse_file("data.json")   # lazy, like parse
 `os.PathLike` path and raise `OSError` (e.g. `FileNotFoundError`) when the
 file cannot be read.
 
+### Compressed input: gzip and zstd
+
+Every function that reads JSON from `bytes`, `bytearray`, `memoryview` or
+a file also reads gzip and zstd data. The format is recognized from the
+first bytes, which no JSON text can start with, so there is nothing to
+set:
+
+```python
+doc = fastsimdjson.load_file("data.json.gz")
+rows = fastsimdjson.loads_many(open("events.ndjson.zst", "rb").read(), threads=8)
+table = fastsimdjson.load_arrow_file("events.ndjson.zst", threads=8)
+raw = fastsimdjson.decompress(data, max_size=1 << 30)   # just the bytes
+```
+
+This covers `loads`, `load`, `load_file`, `parse`, `parse_file`,
+`loads_many`, `parse_many`, `map_many`, `loads_arrow`, `load_arrow_file`,
+`json_to_msgpack` and `minify`. A `str` is text and is never decompressed.
+Most functions decompress the input in full, with the GIL released, and
+then parse it. Corrupted or truncated data raises `ValueError`.
+
+zstd data made of several frames is read in a single pass by
+`loads_arrow`, `load_arrow_file`, `json_to_msgpack(..., ndjson=True)` and,
+on free-threaded Python, by `loads_many`, `parse_many` and `map_many` with
+`threads=`. Each thread takes a block of frames (about `block_size` bytes
+of JSON for Arrow and MessagePack, 256 KiB for the streams), decompresses
+it into a buffer of its own and reads it right away, while it is still in
+the cache (simdjson_arrow and simdjson_msgpack read input in blocks given
+by a callback: their threads and parsers do the work). The decompressed
+input never exists in full, and the memory it would take is saved: 812 MB
+for the file of the benchmarks below. Every block but the last must end
+with a line feed, so that no record spans two blocks. When that fails, or
+a block cannot be read alone (a record over several lines, an error), the
+input is decompressed in full and read as usual (the streams go on from the
+block where it happened, so `fn` is not called twice on a document). The
+results and errors are then the same as for the uncompressed input.
+
+* **gzip** is decompressed with libdeflate, faster than the `gzip` module.
+  Concatenated members, as written by `cat a.gz b.gz` or pigz, are read
+  one after the other. A gzip stream can only be decompressed from start
+  to end, so it uses one thread.
+* **zstd** can hold many independent frames, one after the other. With
+  `threads=`, the frames are decompressed in parallel, each straight to its
+  place in the output when it records its decompressed size. Skippable frames
+  are ignored. The `zstd` command line writes one frame, which takes one
+  thread. To get files that decompress in parallel, write NDJSON in frames
+  of a few hundred KiB of whole lines:
+
+  ```python
+  from compression import zstd   # Python 3.14; or the zstandard package
+
+  def write_zstd_frames(path, ndjson: bytes, frame=256 << 10):
+      with open(path, "wb") as out:
+          pos = 0
+          while pos < len(ndjson):
+              end = ndjson.find(b"\n", min(pos + frame, len(ndjson)) - 1) + 1 or len(ndjson)
+              out.write(zstd.compress(ndjson[pos:end]))
+              pos = end
+  ```
+
+  The result is still an ordinary `.zst` file: `zstd -d` reads it, at about
+  the size of a single-frame file (6% larger with 256 KiB frames on
+  repetitive NDJSON). `pzstd` also writes many frames. Its frames do not
+  record their size, so they are decompressed in parallel into buffers of
+  their own and then copied into place.
+
+`decompress(data, *, max_size=None, threads=None)` returns the decompressed
+`bytes` and raises `ValueError` if the data is neither gzip nor zstd. With
+`max_size`, it stops with `ValueError` as soon as the output would exceed
+that size, which protects against decompression bombs from untrusted
+sources. The other functions set no limit.
+
+### Remote input: `fetch` and `load_url`
+
+Over a network, the bytes on the wire cost more than parsing them. `fetch`
+downloads a URL with the standard `urllib.request` (no new dependency:
+proxies, certificates and `file://` URLs work as they do there), asks the
+server for compressed data with `Accept-Encoding: zstd, gzip`, and returns
+the body as sent. Since every function reads gzip and zstd, the
+compressed bytes go straight to the one you need:
+
+```python
+doc = fastsimdjson.load_url("https://example.com/data.json")
+data = fastsimdjson.fetch("https://example.com/events.ndjson.zst", timeout=30)
+table = fastsimdjson.loads_arrow(data, threads=8)   # zstd frames: a single pass
+rows = fastsimdjson.loads_many(data, threads=8)
+```
+
+* `url` is a `str` or a `urllib.request.Request`. `headers=` adds headers
+  to the request, and may replace `Accept-Encoding`; `timeout=` is given
+  to `urlopen`. HTTP errors raise `urllib.error.HTTPError`, as with `urlopen`.
+* A body sent with another `Content-Encoding` (`br`, `deflate` or several
+  stacked) raises `ValueError`. A compressed file sent as is (say, a
+  `.json.gz` without a `Content-Encoding`) is recognized from its first
+  bytes like any other input.
+* `load_url(url, *, headers=None, timeout=None, max_size=None, threads=None)`
+  is `loads(fetch(url))`: it decompresses the body, zstd frames on up to
+  `threads` threads, and parses it.
+* `max_size` stops with `ValueError` when the body exceeds that many bytes.
+  In `load_url`, it also bounds the decompressed size, to guard against
+  decompression bombs from untrusted servers.
+
+The download comes first, then the decompression and the parsing: they
+do not overlap. At network speeds, the time to decompress and parse (a few
+GB/s) is small next to the time to download.
+
 ### `loads_many` and `parse_many`: streams of documents
 
 ```python
@@ -371,6 +479,11 @@ before it are kept and the rest is parsed in the calling thread, as without
 threads. An exception raised by `fn` is raised again, for the first document
 where it happened; `fn` may then have been called on later documents, in
 other threads, and it must be safe to call from several threads at once.
+On free-threaded Python 3.14 and newer, `map_many` gives `fn` deferred
+reference counting, as functions defined at the top of a module have: the
+threads then do not all change its reference count at each call, which
+kept a lambda made inside a function at the speed of one thread. `fn` is
+then freed by the garbage collector.
 
 The worker threads are started by the first call that needs them and kept
 for later calls (they wait, detached from the interpreter, between calls,
@@ -610,13 +723,18 @@ it with `isinstance`. `Object` is a `Mapping[str, Any]` and `Array` a
 ## Build and test
 
 Python 3.10 or newer, and a C++17 compiler (clang, GCC or MSVC). The simdjson
-5.4.0 and simdutf 9.2.1 amalgamations, simdjson_arrow 0.1.6 (NDJSON to Arrow
+5.4.0 and simdutf 9.2.1 amalgamations, simdjson_arrow 0.1.7 (NDJSON to Arrow
 and back: `simdjson_arrow.h` and `simdjson_arrow.cpp`) and simdjson_msgpack
-0.1.3 (JSON to MessagePack and back: `simdjson_msgpack.h` and
+0.1.4 (JSON to MessagePack and back: `simdjson_msgpack.h` and
 `simdjson_msgpack.cpp`), both under the Apache-2.0 license, are already in
 `vendor/`. simdjson_arrow includes zmij 1.2 (shortest float formatting, MIT
 license), which simdjson_msgpack, `dumps` and `dumpb` also use
 (`vendor/zmij.h`).
+Compressed input uses libdeflate 1.27 (gzip; MIT license:
+`vendor/libdeflate/`, its decompressor only) and the zstd 1.5.7 single-file
+decoder (BSD license: `vendor/zstddeclib.c`, `vendor/zstd.h`), compiled as
+C with their symbols hidden. `vendor/libdeflate/lib/lib_common.h` has one
+change: the build may define `LIBDEFLATE_EXPORT_SYM`.
 The tests of the Arrow functions (`tests/test_arrow.py`) run when pyarrow is
 installed (and polars, for one of them); otherwise they are skipped.
 
@@ -1127,6 +1245,120 @@ times faster. On 64 threads, these numbers vary by up to a third from one
 run to the next. With the collector enabled,
 Python collects after the call returns: it examines the millions of objects
 just created, which takes about 0.1 s here, with or without threads.
+
+### Compressed input
+
+The 812 MB NDJSON file of
+[Parsing compressed JSON at 40 GB/s](https://lemire.me/blog/2026/10/01/parsing-compressed-json-at-40-gb-s/) (6.4 million
+records like `{"id":0,"active":true,"user":{"name":"user_0","tags":["guest"]},"score":-7379,"note":"..."}`),
+compressed four ways in memory. Intel Xeon Gold 6548N (64 cores on two
+sockets), Python 3.14.10 (free-threaded 3.14.10t for `loads_many` and
+`map_many`, collector disabled as above), GCC 16.2. GB/s of uncompressed
+JSON, the best of three runs:
+
+| input | MB | ratio |
+|---|---:|---:|
+| NDJSON | 812.0 | 1.0 |
+| gzip, level 6 (one member) | 57.2 | 14.2 |
+| zstd, one frame (as `zstd` writes it) | 59.7 | 13.6 |
+| zstd, frames of 256 KiB of whole lines | 60.6 | 13.4 |
+| zstd frames without their size (as `pzstd` writes them) | 60.6 | 13.4 |
+
+**Decompression alone**: `gzip.decompress` and `compression.zstd.decompress`
+(Python 3.14) against `fastsimdjson.decompress(data, threads=N)`:
+
+| input | standard library | 1 thread | 8 | 32 | 64 |
+|---|---:|---:|---:|---:|---:|
+| gzip | 0.82 | 2.87 | 2.87 | 2.87 | 2.87 |
+| zstd, one frame | 1.25 | 1.58 | 1.58 | 1.58 | 1.58 |
+| zstd, 256 KiB frames | 0.03 | 1.89 | 9.9 | **29.1** | 13.9 |
+| zstd frames without size | 0.03 | 1.79 | 5.1 | 16.2 | 9.6 |
+
+libdeflate decompresses gzip 3.5 times as fast as the `gzip` module, but a
+gzip stream takes one thread. The standard library is very slow on many
+small zstd frames; `decompress` reads them in parallel. On 64 threads, its
+speed drops and varies from run to run (up to 45 GB/s in a fresh process):
+it writes one 812 MB output from the cores of both sockets. The
+single-pass functions below never build that output, and keep their speed.
+
+**A query on several threads**: count the active records with a positive
+score, reading only those two fields, in a function that runs in the
+threads:
+
+```python
+hits = fastsimdjson.map_many(lambda r: True if r[0] and r[1] > 0 else None,
+                             data, fields=["/active", "/score"],
+                             drop_none=True, threads=64)
+```
+
+| input | 1 thread | 8 | 32 | 64 |
+|---|---:|---:|---:|---:|
+| NDJSON | 0.91 | 6.25 | 18.0 | **30.2** |
+| gzip | 0.73 | 2.33 | 2.91 | 3.06 |
+| zstd, one frame | 0.64 | 1.52 | 1.85 | 1.89 |
+| zstd, 256 KiB frames | 0.65 | 4.06 | 14.9 | **23.4** |
+| zstd frames without size | 0.60 | 5.00 | 13.8 | 22.6 |
+
+**All the records as Python objects**, `loads_many(data, threads=N)` (the
+time to free the 6.4 million dicts afterwards, about a second, is not
+counted):
+
+| input | 1 thread | 8 | 32 | 64 |
+|---|---:|---:|---:|---:|
+| NDJSON | 0.35 | 2.47 | 5.29 | 6.36 |
+| gzip | 0.31 | 1.37 | 2.12 | 2.35 |
+| zstd, one frame | 0.29 | 1.07 | 1.51 | 1.59 |
+| zstd, 256 KiB frames | 0.30 | 2.05 | 5.02 | **6.93** |
+| zstd frames without size | 0.28 | 2.07 | 4.87 | 5.85 |
+
+**Arrow and MessagePack**, `loads_arrow(data, threads=N)` and
+`json_to_msgpack(data, ndjson=True, threads=N)`:
+
+| input | Arrow, 1 thread | 8 | 32 | 64 | MessagePack, 1 thread | 8 | 32 | 64 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| NDJSON | 0.96 | 6.76 | 23.2 | 20.9 | 0.76 | 5.67 | 15.8 | 15.6 |
+| gzip | 0.72 | 2.02 | 2.51 | 2.49 | 0.60 | 1.90 | 2.40 | 2.39 |
+| zstd, one frame | 0.60 | 1.28 | 1.47 | 1.46 | 0.51 | 1.24 | 1.43 | 1.42 |
+| zstd, 256 KiB frames | 0.70 | 5.09 | 17.6 | 17.4 | 0.59 | 4.54 | 14.3 | 13.7 |
+| zstd frames without size | 0.68 | 4.97 | 13.7 | 14.8 | 0.57 | 4.29 | 11.4 | 9.11 |
+
+What to take from it:
+
+* **Write zstd in frames.** Frames of 256 KiB cost 1.5% in size over a
+  single frame here, and on many threads they are read 7 to 12 times as
+  fast as one frame or gzip, at 75% to 110% of the speed of the
+  uncompressed file, which is 13 times larger. The README section on
+  compressed input shows a writer in ten lines.
+* **gzip and single-frame zstd** are limited by their single decompression
+  thread, at about 1.5 to 3 GB/s whatever the function: still several times the
+  speed of the standard library, and far beyond most networks.
+* **On one thread**, decompression adds 17% to 42% to the time.
+* **The query** uses a lambda made at each call. On free-threaded Python,
+  a function that is not defined at the top of a module has a reference
+  count that every thread changes at each call; `map_many` gives `fn`
+  deferred reference counting (Python 3.14), without which this query
+  stays at 1 GB/s on any number of threads. Results that are new objects
+  (ints, strs) must be freed by the calling thread after the call: 1.2
+  million ints made by other threads took 0.08 s, ten times as long as
+  ints made by the calling thread.
+
+**Whole documents in gzip**: the 22 files of the first benchmark, each
+gzipped, read with `loads` (the format is detected), against
+`json.loads(gzip.decompress(data))`. Over all the files, `loads` reads
+0.66 GB/s of plain JSON and 0.43 GB/s of gzipped JSON, against 0.12 GB/s
+for the standard library: 3.6 times as fast. The gain is largest on the
+files that compress the most (`citm_catalog.json`, 45 to 1: 0.98 against
+1.07 GB/s uncompressed).
+
+The benchmark is `bench_compressed.py`:
+
+```
+python bench_compressed.py sizes data.ndjson
+THREADS=1,8,32,64 python bench_compressed.py decompress data.ndjson
+THREADS=1,8,32,64 python bench_compressed.py arrow data.ndjson
+THREADS=1,8,32,64 python3.14t bench_compressed.py streams data.ndjson
+python bench_compressed.py documents simdjson-data/jsonexamples/*.json
+```
 
 ## Limitations
 

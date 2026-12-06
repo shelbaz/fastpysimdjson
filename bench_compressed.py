@@ -14,8 +14,9 @@ writers produce). Needs compression.zstd (Python 3.14).
 * decompress: the standard library (gzip, compression.zstd; one thread)
   against fastsimdjson.decompress.
 * streams: loads_many and map_many with threads= (free-threaded Python for
-  several threads). The query sums "score" over the records whose "active"
-  is true, reading only those two fields (fields=).
+  several threads), with the collector disabled. The query counts the
+  records whose "active" is true and "score" positive, reading only those
+  two fields (fields=).
 * arrow: loads_arrow and json_to_msgpack(ndjson=True).
 * documents: loads of each file, then of the file in gzip, against
   json.loads(gzip.decompress(...)).
@@ -23,6 +24,7 @@ writers produce). Needs compression.zstd (Python 3.14).
 Speeds are GB/s of uncompressed JSON, the best of a few runs; the rows are
 Markdown.
 """
+import gc
 import gzip
 import json
 import os
@@ -62,12 +64,14 @@ def encodings(raw):
 
 
 def best(fn, size, rounds=ROUNDS):
+    """GB/s of the fastest call (the time to free its result is not counted)."""
     fn()
     times = []
     for _ in range(rounds):
         start = time.perf_counter()
-        fn()
+        result = fn()
         times.append(time.perf_counter() - start)
+        del result
     return size / min(times) / 1e9
 
 
@@ -109,16 +113,19 @@ def decompress(path):
 
 
 def query(data, t):
-    """The sum of score over the active records."""
-    scores = fastsimdjson.map_many(
-        lambda r: r[1] if r[0] else None, data, fields=["/active", "/score"],
+    """The number of active records with a positive score."""
+    hits = fastsimdjson.map_many(
+        lambda r: True if r[0] and r[1] > 0 else None, data, fields=["/active", "/score"],
         drop_none=True, threads=t,
     )
-    return sum(scores)
+    return len(hits)
 
 
 def streams(path):
     raw, inputs = load(path)
+    # As in the README's streams benchmark: the collector would examine the
+    # millions of objects made by each call.
+    gc.disable()
     want = query(raw, THREADS[-1])
     for name, data in inputs.items():
         assert query(data, THREADS[-1]) == want, name
