@@ -145,6 +145,7 @@ def dumpb_many(
     threads: int | None = None,
 ) -> bytes: ...
 def minify(data: _Input, /) -> bytes: ...
+def _parse_only(data: bytes, /) -> int: ...  # benchmarks: parse, build nothing; the error code
 
 # Compressed input: every function that reads JSON from bytes, bytearray or
 # memoryview also reads gzip or zstd data, recognized by its first bytes.
