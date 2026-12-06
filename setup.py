@@ -42,7 +42,9 @@ class BuildExt(build_ext):
     def build_extensions(self):
         msvc = self.compiler.compiler_type == "msvc"
         args = ["/std:c++17", "/O2", "/EHsc", "/utf-8"] if msvc else ["-std=c++17", "-O3"]
-        cargs = ["/O2"] if msvc else ["-O3", "-fvisibility=hidden", "-Wno-sign-compare"]
+        # libdeflate uses C11 atomics (stdatomic.h), which MSVC only has with /std:c11.
+        cargs = (["/O2", "/std:c11", "/experimental:c11atomics"] if msvc
+                 else ["-O3", "-fvisibility=hidden", "-Wno-sign-compare"])
         objects = self.compiler.compile(
             C_SOURCES, output_dir=self.build_temp, macros=[("NDEBUG", None)] + C_DEFINES,
             include_dirs=["vendor", "vendor/libdeflate"], extra_postargs=cargs,

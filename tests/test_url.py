@@ -4,12 +4,16 @@
 import gzip
 import http.server
 import json
+import sys
 import threading
 import urllib.request
 
 import pytest
 
 import fastsimdjson
+
+if sys.platform == "emscripten":  # Pyodide: no sockets, no threads
+    pytest.skip("needs a local HTTP server", allow_module_level=True)
 
 try:
     from compression import zstd  # Python 3.14
