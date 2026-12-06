@@ -44,6 +44,7 @@
 #include "simdjson_msgpack.h" // JSON to MessagePack and back (vendor/simdjson_msgpack.cpp)
 #include "simdutf.h"
 #include "zmij.h" // shortest float digits for dumps and dumpb (in vendor/simdjson_arrow.cpp)
+#include "compressed.h" // gzip and zstd input (vendor/libdeflate, vendor/zstddeclib.c)
 
 #ifdef _MSC_VER
 #include <intrin.h>
@@ -843,9 +844,132 @@ PyObject *parse_buffer(const char *buf, size_t len, PyObject *original) {
   return res;
 }
 
-// Calls Parse on the bytes of arg (bytes, str, bytearray or memoryview).
+// ---------------------------------------------------------------------------
+// Compressed input (src/compressed.h). Every function that reads JSON from a
+// buffer (not a str) decompresses gzip or zstd input first.
+// ---------------------------------------------------------------------------
+
+// The format of the bytes of arg, from their first bytes: codec::none for a
+// str, an object that is not a contiguous buffer, or uncompressed data.
+compressed::codec input_codec(PyObject *arg) {
+  if (PyBytes_Check(arg)) {
+    return compressed::detect(PyBytes_AS_STRING(arg), size_t(PyBytes_GET_SIZE(arg)));
+  }
+  if (PyUnicode_Check(arg) || !PyObject_CheckBuffer(arg)) {
+    return compressed::codec::none;
+  }
+  Py_buffer view;
+  if (PyObject_GetBuffer(arg, &view, PyBUF_SIMPLE) < 0) {
+    PyErr_Clear(); // a strided memoryview: the caller reports it
+    return compressed::codec::none;
+  }
+  // Only the first bytes: a bytearray written by another thread meanwhile is
+  // copied before it is decompressed (decompressed_input).
+  compressed::codec c = compressed::detect(static_cast<const char *>(view.buf),
+                                           view.len < 4 ? size_t(view.len) : 4);
+  PyBuffer_Release(&view);
+  return c;
+}
+
+// The bytes of arg decompressed (gzip or zstd: a new bytes object) on up to
+// `threads` threads, or a new reference to arg if it is not compressed;
+// nullptr after an error (ValueError for corrupted data).
+PyObject *decompressed_input(PyObject *arg, size_t threads, size_t max_size = SIZE_MAX) {
+  compressed::codec c = input_codec(arg);
+  if (c == compressed::codec::none) {
+    return Py_NewRef(arg);
+  }
+  // bytes and an mmap are read in place; a bytearray or a memoryview, which
+  // another thread could change or resize while we read, is copied first.
+  PyObject *source = PyBytes_Check(arg) || !(PyByteArray_Check(arg) || PyMemoryView_Check(arg))
+                         ? Py_NewRef(arg)
+                         : PyBytes_FromObject(arg);
+  if (source == nullptr) {
+    return nullptr;
+  }
+  Py_buffer view;
+  if (PyObject_GetBuffer(source, &view, PyBUF_SIMPLE) < 0) {
+    Py_DECREF(source);
+    return nullptr;
+  }
+  PyObject *r = decompress_buffer(static_cast<const char *>(view.buf), size_t(view.len),
+                                  compressed::detect(static_cast<const char *>(view.buf),
+                                                     size_t(view.len)),
+                                  threads, max_size);
+  PyBuffer_Release(&view);
+  Py_DECREF(source);
+  return r;
+}
+
+// decompress(data, /, *, max_size=None, threads=None)
+PyObject *take_threads(PyObject *kwargs, Py_ssize_t *threads, bool *given);
+PyObject *decompress(PyObject *, PyObject *args, PyObject *kwargs) {
+  Py_ssize_t threads;
+  bool given;
+  PyObject *rest = take_threads(kwargs, &threads, &given);
+  if (rest == nullptr && PyErr_Occurred()) {
+    return nullptr;
+  }
+  static const char *kwlist[] = {"", "max_size", nullptr};
+  PyObject *data, *max_obj = Py_None;
+  int ok = PyArg_ParseTupleAndKeywords(args, rest, "O|$O:decompress",
+                                       const_cast<char **>(kwlist), &data, &max_obj);
+  Py_XDECREF(rest);
+  if (!ok) {
+    return nullptr;
+  }
+  size_t max_size = SIZE_MAX;
+  if (max_obj != Py_None) {
+    Py_ssize_t m = PyNumber_AsSsize_t(max_obj, PyExc_OverflowError);
+    if (m == -1 && PyErr_Occurred()) {
+      return nullptr;
+    }
+    if (m < 0) {
+      PyErr_SetString(PyExc_ValueError, "max_size must be at least 0");
+      return nullptr;
+    }
+    max_size = size_t(m);
+  }
+  if (PyUnicode_Check(data) || !PyObject_CheckBuffer(data)) {
+    PyErr_Format(PyExc_TypeError, "Input must be bytes, bytearray or memoryview, not %.200s",
+                 Py_TYPE(data)->tp_name);
+    return nullptr;
+  }
+  if (input_codec(data) == compressed::codec::none) {
+    PyErr_SetString(PyExc_ValueError, "data is neither gzip nor zstd");
+    return nullptr;
+  }
+  return decompressed_input(data, given ? size_t(threads) : 1, max_size);
+}
+
+// _decompressed(data, max_size, threads): data decompressed, or data itself
+// when it is neither gzip nor zstd (for load_url).
+PyObject *decompressed_private(PyObject *, PyObject *args) {
+  PyObject *data;
+  Py_ssize_t max_size, threads;
+  if (!PyArg_ParseTuple(args, "Onn:_decompressed", &data, &max_size, &threads)) {
+    return nullptr;
+  }
+  return decompressed_input(data, threads < 1 ? 1 : size_t(threads),
+                            max_size < 0 ? SIZE_MAX : size_t(max_size));
+}
+
+// Calls Parse on the bytes of arg (bytes, str, bytearray or memoryview),
+// decompressed first if they are gzip or zstd.
 template <class F>
 PyObject *with_input_f(PyObject *arg, F &&Parse) {
+  if (PyBytes_Check(arg) ? compressed::detect(PyBytes_AS_STRING(arg),
+                                              size_t(PyBytes_GET_SIZE(arg))) !=
+                               compressed::codec::none
+                         : !PyUnicode_Check(arg) && input_codec(arg) != compressed::codec::none) {
+    PyObject *d = decompressed_input(arg, 1);
+    if (d == nullptr) {
+      return nullptr;
+    }
+    PyObject *r = Parse(PyBytes_AS_STRING(d), size_t(PyBytes_GET_SIZE(d)), d);
+    Py_DECREF(d);
+    return r;
+  }
   if (PyBytes_Check(arg)) {
     return Parse(PyBytes_AS_STRING(arg), size_t(PyBytes_GET_SIZE(arg)), arg);
   }
@@ -4121,6 +4245,7 @@ struct StreamObject {
   bool owns_fields;     // false in the chunks of a parallel run
   bool on_demand;       // fields= read with On-Demand (see od_next), until a switch
   bool chunk;           // a chunk of a parallel run
+  bool zstd_frames;     // buf is still zstd: run_stream reads it in blocks, or inflates it
   struct OnDemand *od;  // the On-Demand stream, once started
   PyObject *plan;       // type=: the capsule of the type's plan (owned by the whole stream)
   parser *p;
@@ -4880,9 +5005,79 @@ bool immutable_exporter(PyObject *mv) {
   return true;
 }
 
-PyObject *make_stream(PyObject *args, PyObject *kwargs, bool lazy) {
+// A reference that is released when it goes out of scope (with the GIL).
+struct OwnedRef {
+  PyObject *p = nullptr;
+  OwnedRef() = default;
+  OwnedRef(const OwnedRef &) = delete;
+  OwnedRef &operator=(const OwnedRef &) = delete;
+  ~OwnedRef() { Py_XDECREF(p); }
+};
+
+// Sets the text of the stream s (whose source holds it), padded if needed;
+// false with MemoryError.
+bool stream_set_input(StreamObject *s, const char *buf, size_t len) {
+  if (needs_unpadded(buf, len)) {
+    s->copy = new (std::nothrow) simdjson::padded_string(buf, len);
+    if (s->copy == nullptr) {
+      PyErr_NoMemory();
+      return false;
+    }
+    buf = s->copy->data();
+  }
+  s->buf = buf;
+  s->len = s->text_len = len;
+  // parse_many skips a UTF-8 byte order mark and, for the array format,
+  // white space and the opening '['; the offsets it reports start after.
+  size_t i = s->len >= 3 && memcmp(buf, "\xEF\xBB\xBF", 3) == 0 ? 3 : 0;
+  s->open = s->close = size_t(-1);
+  if (s->format == simdjson::stream_format::comma_delimited_array) {
+    while (i < s->len && json_space(buf[i])) {
+      i++;
+    }
+    size_t j = s->len;
+    while (j > i && json_space(buf[j - 1])) {
+      j--;
+    }
+    if (i < s->len && buf[i] == '[') {
+      s->open = i++;
+    }
+    if (j > i && buf[j - 1] == ']') {
+      s->close = j - 1;
+    }
+  }
+  s->prefix = i;
+  if (s->format != simdjson::stream_format::whitespace_delimited &&
+      s->format != simdjson::stream_format::newline_delimited && s->batch_size < s->len) {
+    // A restart in the middle of the input would miss a separator, so one
+    // batch covers the whole input.
+    s->batch_size = s->len;
+  }
+  return true;
+}
+
+// A stream whose input is still zstd (zstd_frames), before it starts:
+// decompresses its input on up to `threads` threads and reads that instead.
+bool stream_inflate(StreamObject *s, size_t threads) {
+  PyObject *d = decompressed_input(s->source, threads);
+  if (d == nullptr) {
+    return false;
+  }
+  delete s->copy;
+  s->copy = nullptr;
+  Py_SETREF(s->source, d);
+  s->zstd_frames = false;
+  return stream_set_input(s, PyBytes_AS_STRING(d), size_t(PyBytes_GET_SIZE(d)));
+}
+
+// The stream of the documents in data. With defer_zstd, zstd data in one of
+// the formats that threads cut into pieces is kept compressed (zstd_frames):
+// run_stream then reads its frames in blocks, or decompresses it all.
+PyObject *make_stream(PyObject *args, PyObject *kwargs, bool lazy, size_t threads = 1,
+                      bool defer_zstd = false) {
   static const char *kwlist[] = {"data", "format", "batch_size", nullptr};
   PyObject *data;
+  OwnedRef decompressed; // the decompressed input, if it was compressed
   const char *format = "whitespace";
   Py_ssize_t batch_size = Py_ssize_t(simdjson::dom::DEFAULT_BATCH_SIZE);
   if (!PyArg_ParseTupleAndKeywords(args, kwargs, "O|$sn",
@@ -4910,6 +5105,21 @@ PyObject *make_stream(PyObject *args, PyObject *kwargs, bool lazy) {
   if (batch_size < 64) {
     PyErr_SetString(PyExc_ValueError, "batch_size must be at least 64");
     return nullptr;
+  }
+  bool zstd_frames = false;
+  if (compressed::codec c = input_codec(data); c != compressed::codec::none) {
+    zstd_frames = defer_zstd && c == compressed::codec::zstd &&
+                  (fmt == simdjson::stream_format::whitespace_delimited ||
+                   fmt == simdjson::stream_format::newline_delimited);
+    // Kept compressed: a bytes object (a copy of anything else, which is
+    // small), read in place by the threads without the GIL.
+    decompressed.p = !zstd_frames         ? decompressed_input(data, threads)
+                     : PyBytes_Check(data) ? Py_NewRef(data)
+                                           : PyBytes_FromObject(data);
+    if (decompressed.p == nullptr) {
+      return nullptr;
+    }
+    data = decompressed.p; // a new bytes object, held by the stream as its source
   }
   const char *buf = nullptr;
   Py_ssize_t len = 0;
@@ -4965,6 +5175,7 @@ PyObject *make_stream(PyObject *args, PyObject *kwargs, bool lazy) {
   s->on_demand = s->chunk = false;
   s->od = nullptr;
   s->plan = nullptr;
+  s->zstd_frames = zstd_frames;
   PyObject *self = reinterpret_cast<PyObject *>(s);
   if (must_copy) {
     PyObject *b = PyBytes_FromObject(data);
@@ -4980,41 +5191,9 @@ PyObject *make_stream(PyObject *args, PyObject *kwargs, bool lazy) {
   } else {
     s->source = Py_NewRef(data);
   }
-  if (needs_unpadded(buf, size_t(len))) {
-    s->copy = new (std::nothrow) simdjson::padded_string(buf, size_t(len));
-    if (s->copy == nullptr) {
-      Py_DECREF(self);
-      return PyErr_NoMemory();
-    }
-    buf = s->copy->data();
-  }
-  s->buf = buf;
-  s->len = s->text_len = size_t(len);
-  // parse_many skips a UTF-8 byte order mark and, for the array format,
-  // white space and the opening '['; the offsets it reports start after.
-  size_t i = s->len >= 3 && memcmp(buf, "\xEF\xBB\xBF", 3) == 0 ? 3 : 0;
-  s->open = s->close = size_t(-1);
-  if (fmt == simdjson::stream_format::comma_delimited_array) {
-    while (i < s->len && json_space(buf[i])) {
-      i++;
-    }
-    size_t j = s->len;
-    while (j > i && json_space(buf[j - 1])) {
-      j--;
-    }
-    if (i < s->len && buf[i] == '[') {
-      s->open = i++;
-    }
-    if (j > i && buf[j - 1] == ']') {
-      s->close = j - 1;
-    }
-  }
-  s->prefix = i;
-  if (fmt != simdjson::stream_format::whitespace_delimited &&
-      fmt != simdjson::stream_format::newline_delimited && s->batch_size < s->len) {
-    // A restart in the middle of the input would miss a separator, so one
-    // batch covers the whole input.
-    s->batch_size = s->len;
+  if (!stream_set_input(s, buf, size_t(len))) {
+    Py_DECREF(self);
+    return nullptr;
   }
   s->p = new (std::nothrow) parser();
   if (s->p == nullptr) {
@@ -5058,9 +5237,12 @@ PyObject *make_stream(PyObject *args, PyObject *kwargs, bool lazy) {
 // the calling thread finishes the document.
 // ---------------------------------------------------------------------------
 
-// A stream over [from, to) of the input of `whole`, sharing its buffer. A
-// chunk of a parallel run uses this thread's chunk parser when it is free.
-StreamObject *stream_over(StreamObject *whole, size_t from, size_t to, bool chunk = false) {
+// A stream over [from, to) of the input of `whole`, sharing its buffer; or,
+// with block, over [from, to) of block (a padded buffer, which must outlive
+// the stream: a block of zstd frames, skipping `prefix` bytes at its start).
+// A chunk of a parallel run uses this thread's chunk parser when it is free.
+StreamObject *stream_over(StreamObject *whole, size_t from, size_t to, bool chunk = false,
+                          const char *block = nullptr, size_t prefix = 0) {
   StreamObject *s = PyObject_New(StreamObject, StreamType);
   if (s == nullptr) {
     return nullptr;
@@ -5071,9 +5253,9 @@ StreamObject *stream_over(StreamObject *whole, size_t from, size_t to, bool chun
   s->stream = nullptr;
   s->p = nullptr;
   new (&s->it) document_stream::iterator();
-  s->buf = whole->buf;
+  s->buf = block != nullptr ? block : whole->buf;
   s->len = to;
-  s->text_len = whole->len;
+  s->text_len = block != nullptr ? to : whole->len;
   s->batch_size = whole->batch_size;
   s->format = whole->format;
   s->lazy = whole->lazy;
@@ -5081,7 +5263,7 @@ StreamObject *stream_over(StreamObject *whole, size_t from, size_t to, bool chun
   s->active = false;
   s->base = 0;
   s->last_end = from;
-  s->prefix = whole->prefix;
+  s->prefix = block != nullptr ? prefix : whole->prefix;
   s->open = whole->open;
   s->close = whole->close;
   s->no_fallback = s->need_fallback = s->borrowed_parser = s->running = false;
@@ -5089,6 +5271,7 @@ StreamObject *stream_over(StreamObject *whole, size_t from, size_t to, bool chun
   s->owns_fields = false;
   s->on_demand = whole->on_demand;
   s->chunk = chunk;
+  s->zstd_frames = false;
   s->od = nullptr;
   s->plan = whole->plan;
   if (chunk && !g_thread_parser.chunk_parser_busy) {
@@ -5135,6 +5318,9 @@ struct ParallelRun : PoolTask {
   bool drop_none = false; // map_many(drop_none=True): fn's None results are not kept
   char delimiter = '\n';
   bool snap_after = true; // false: the next slice starts on the delimiter
+  // zstd input (whole->zstd_frames): chunk i is block i of these frames,
+  // which the worker decompresses into a buffer of its own.
+  const compressed::Blocks *frames = nullptr;
   struct Chunk {
     // The chunk's results (owned references). A plain vector, not a list:
     // the caller moves them into its list without touching their reference
@@ -5143,6 +5329,7 @@ struct ParallelRun : PoolTask {
     bool failed = false;       // stopped before the end of the chunk
     PyObject *exc = nullptr;   // the exception fn raised, if it did
     size_t resume_at = 0;      // where the one-thread run goes on
+    size_t size = 0;           // frames: the bytes of the decompressed block
   };
   std::vector<Chunk> chunks;
   // Block b holds the slices [next, end) not yet claimed. Padded to 64 bytes
@@ -5214,15 +5401,48 @@ struct ParallelRun : PoolTask {
     }
   }
 
-  // On an attached thread.
-  void run_chunk(size_t i) {
-    Chunk &c = chunks[i];
-    Range range = slice_bounds(i);
-    c.resume_at = range.begin;
-    if (range.begin >= range.end) {
-      return; // inside a document longer than the slice: parsed with the previous one
+  // Block i of the frames, decompressed into zw.buf (padded): false if the
+  // block is not valid zstd, or does not end with a line feed (but for the
+  // last one), so that a document could span two blocks.
+  bool inflate_block(size_t i, compressed::Worker &zw) {
+    if (zw.ctx == nullptr && (zw.ctx = ZSTD_createDCtx()) == nullptr) {
+      return false;
     }
-    StreamObject *st = stream_over(whole, range.begin, range.end, true);
+    bool ok;
+    size_t size = 0;
+    Py_BEGIN_ALLOW_THREADS
+    ok = compressed::decompress_block(zw, whole->buf, *frames, i, simdjson::SIMDJSON_PADDING,
+                                      &size);
+    Py_END_ALLOW_THREADS
+    chunks[i].size = size;
+    return ok && (i + 1 == frames->count() || size == 0 || zw.buf[size - 1] == '\n');
+  }
+
+  // On an attached thread. zw: the worker's zstd context and buffer.
+  void run_chunk(size_t i, compressed::Worker &zw) {
+    Chunk &c = chunks[i];
+    StreamObject *st;
+    if (frames != nullptr) {
+      c.resume_at = 0; // in the block
+      if (!inflate_block(i, zw)) {
+        c.failed = true;
+        note_failure(i);
+        return;
+      }
+      if (c.size == 0) {
+        return;
+      }
+      // As parse_many, the first block skips a byte order mark.
+      size_t prefix = i == 0 && c.size >= 3 && memcmp(zw.buf, "\xEF\xBB\xBF", 3) == 0 ? 3 : 0;
+      st = stream_over(whole, 0, c.size, true, zw.buf, prefix);
+    } else {
+      Range range = slice_bounds(i);
+      c.resume_at = range.begin;
+      if (range.begin >= range.end) {
+        return; // inside a document longer than the slice: parsed with the previous one
+      }
+      st = stream_over(whole, range.begin, range.end, true);
+    }
     if (st == nullptr) {
       PyErr_Clear(); // the one-thread run will report it
       c.failed = true;
@@ -5286,6 +5506,7 @@ struct ParallelRun : PoolTask {
     // its threads, so each one keeps reading the same region of the input.
     thread_local size_t worker = g_next_worker.fetch_add(1);
     size_t me = worker % nblocks;
+    compressed::Worker zw; // frames: this call's zstd context and buffer
     for (size_t k = 0; k < nblocks; k++) {
       Block &b = blocks[(me + k) % nblocks];
       for (;;) {
@@ -5293,7 +5514,7 @@ struct ParallelRun : PoolTask {
         if (i >= b.end || i > first_failure.load()) {
           break;
         }
-        run_chunk(i);
+        run_chunk(i, zw);
         Py_BEGIN_ALLOW_THREADS
         Py_END_ALLOW_THREADS
       }
@@ -5538,6 +5759,15 @@ void pool_after_fork() {
 
 // All the results (documents, or fn of each) of the stream `whole`, as a
 // list, using up to `threads` threads.
+//
+// zstd input (whole->zstd_frames) is read in a single pass when it has
+// several frames: each chunk of the run is a block of whole frames (about
+// kSlice bytes once decompressed), which a worker decompresses into a buffer
+// of its own and parses at once. The decompressed input never exists in full.
+// At the first failure (as for slices, or a block that is not valid zstd or
+// does not end with a line feed), the input is decompressed in full and the
+// calling thread goes on from the same place: the results and errors are
+// those of the uncompressed input.
 PyObject *run_stream(StreamObject *whole, PyObject *fn, size_t threads, bool drop_none) {
   PyObject *result = PyList_New(0);
   if (result == nullptr) {
@@ -5545,8 +5775,24 @@ PyObject *run_stream(StreamObject *whole, PyObject *fn, size_t threads, bool dro
   }
   size_t resume_at = 0;
 #ifdef Py_GIL_DISABLED
-  if (threads > 1 && whole->len >= (size_t(1) << 17)) {
+  compressed::Blocks frames;
+  bool use_frames = false;
+  size_t frames_size = 0; // the decompressed size, as plan_blocks estimates it
+  if (whole->zstd_frames && threads > 1) {
+    use_frames = compressed::plan_blocks(whole->buf, whole->len, ParallelRun::kSlice, frames) &&
+                 frames.count() >= 2;
+    for (const compressed::Frame &fr : frames.frames) {
+      size_t add = fr.known ? fr.dsize : (fr.csize > SIZE_MAX / 4 ? SIZE_MAX / 4 : fr.csize * 4);
+      frames_size = add > SIZE_MAX - frames_size ? SIZE_MAX : frames_size + add;
+    }
+  }
+  if (whole->zstd_frames && !use_frames && !stream_inflate(whole, threads)) {
+    Py_DECREF(result);
+    return nullptr;
+  }
+  if (use_frames || (threads > 1 && whole->len >= (size_t(1) << 17))) {
     ParallelRun run;
+    run.frames = use_frames ? &frames : nullptr;
     run.whole = whole;
     run.fn = fn;
     run.drop_none = drop_none;
@@ -5556,9 +5802,10 @@ PyObject *run_stream(StreamObject *whole, PyObject *fn, size_t threads, bool dro
     bool seq = whole->format == simdjson::stream_format::json_sequence;
     run.delimiter = seq ? '\x1e' : '\n';
     run.snap_after = !seq;
-    run.chunks.resize((whole->len - 1) / ParallelRun::kSlice + 1);
+    run.chunks.resize(use_frames ? frames.count() : (whole->len - 1) / ParallelRun::kSlice + 1);
     // Starting a thread costs about as much as building 512 KB of documents.
-    size_t nthreads = std::min({threads, run.chunks.size(), std::max<size_t>(whole->len >> 19, 1)});
+    size_t bytes = use_frames ? frames_size : whole->len;
+    size_t nthreads = std::min({threads, run.chunks.size(), std::max<size_t>(bytes >> 19, 1)});
     run.split(nthreads);
     run_on_pool(&run, nthreads);
     size_t f = run.first_failure.load();
@@ -5606,10 +5853,23 @@ PyObject *run_stream(StreamObject *whole, PyObject *fn, size_t threads, bool dro
     if (f == SIZE_MAX) {
       return result;
     }
+    if (use_frames) {
+      // The blocks before f were all read: their sizes give the offset of
+      // block f in the decompressed input.
+      for (size_t i = 0; i < f; i++) {
+        resume_at += run.chunks[i].size;
+      }
+      if (!stream_inflate(whole, threads)) {
+        Py_DECREF(result);
+        return nullptr;
+      }
+    }
   }
-#else
-  (void)threads;
 #endif
+  if (whole->zstd_frames && !stream_inflate(whole, threads)) {
+    Py_DECREF(result);
+    return nullptr;
+  }
   // One thread, from resume_at to the end.
   StreamObject *st = resume_at == 0 ? reinterpret_cast<StreamObject *>(
                                           Py_NewRef(reinterpret_cast<PyObject *>(whole)))
@@ -5754,7 +6014,12 @@ PyObject *stream_or_list(PyObject *args, PyObject *kwargs, bool lazy, PyObject *
       return nullptr;
     }
   }
-  PyObject *self = make_stream(args, rest, lazy);
+#ifdef Py_GIL_DISABLED
+  bool defer_zstd = given && threads > 1; // read in blocks by run_stream
+#else
+  bool defer_zstd = false; // one thread does the work
+#endif
+  PyObject *self = make_stream(args, rest, lazy, given ? size_t(threads) : 1, defer_zstd);
   Py_XDECREF(rest);
   if (self == nullptr) {
     delete fields;
@@ -5809,6 +6074,20 @@ PyObject *map_many(PyObject *, PyObject *args, PyObject *kwargs) {
     PyErr_SetString(PyExc_TypeError, "map_many() fn must be callable");
     return nullptr;
   }
+#if defined(Py_GIL_DISABLED) && PY_VERSION_HEX >= 0x030E0000
+  // Each call of a Python function takes a reference to it. Without the
+  // GIL, a function made by this thread (a lambda or a function defined in
+  // another function, a bound method) has a reference count that the other
+  // threads change atomically, on one cache line: on 32 threads, a query
+  // ran at 1 GB/s instead of 24. Functions defined at the top of a module
+  // already use deferred reference counting, which does not count these
+  // references; we ask for it for fn too. It is then freed by the garbage
+  // collector, not as soon as its last reference goes. (No effect on an
+  // object of another thread, or one the collector does not track.)
+  if (kwargs != nullptr && PyDict_GetItemString(kwargs, "threads") != nullptr) {
+    PyUnstable_Object_EnableDeferredRefcount(fn);
+  }
+#endif
   bool lazy = false, drop_none = false;
   PyObject *rest = kwargs ? PyDict_Copy(kwargs) : nullptr;
   if (kwargs != nullptr && rest == nullptr) {
@@ -6357,11 +6636,108 @@ PyObject *read_arrow(const char *json, size_t length, ArrowReadArguments &a) {
   return reinterpret_cast<PyObject *>(s);
 }
 
+// An ArrowStream of the batches (released on error).
+PyObject *new_arrow_stream(simdjson_arrow::field &&schema, std::vector<ArrowArray> &&batches) {
+  auto *b = new (std::nothrow) std::vector<ArrowArray>();
+  auto *f = new (std::nothrow) simdjson_arrow::field();
+  ArrowStreamObject *s = nullptr;
+  if (b != nullptr && f != nullptr) {
+    s = PyObject_New(ArrowStreamObject, ArrowStreamType);
+  }
+  if (s == nullptr) {
+    for (ArrowArray &a : batches) {
+      a.release(&a);
+    }
+    delete b;
+    delete f;
+    return PyErr_Occurred() ? nullptr : PyErr_NoMemory();
+  }
+  b->swap(batches);
+  *f = std::move(schema);
+  s->schema = f;
+  s->batches = b;
+  return reinterpret_cast<PyObject *>(s);
+}
+
+// NDJSON in zstd frames, read in a single pass: simdjson_arrow's threads
+// each take a block of frames of about block_size bytes (compressed.h),
+// decompress it into a buffer of their own and read it at once, into one
+// batch. With an inferred schema, each block infers its own and
+// simdjson_arrow merges them. Returns the ArrowStream; or nullptr, without
+// an exception, when the data is not for this path (a single block, a record
+// across two blocks, an error): the caller then decompresses it all and
+// reads it, for the same results and errors.
+PyObject *read_arrow_frames(const char *in, size_t n, ArrowReadArguments &a) {
+  compressed::Blocks blocks;
+  if (!compressed::plan_blocks(in, n, a.options.block_size, blocks) || blocks.count() < 2) {
+    return nullptr;
+  }
+  std::vector<ArrowArray> batches;
+  simdjson_arrow::field schema;
+  simdjson_arrow::status st;
+  Py_BEGIN_ALLOW_THREADS
+  try {
+    compressed::BlockSource source(in, blocks, a.options.threads);
+    simdjson_arrow::ndjson_blocks nb;
+    nb.count = blocks.count();
+    nb.get = [&](size_t w, size_t b, simdjson::padded_string_view *out) {
+      const char *data;
+      size_t size;
+      const char *e = source.get(w, b, simdjson::SIMDJSON_PADDING, &data, &size);
+      if (e != nullptr) {
+        return simdjson_arrow::status{e};
+      }
+      *out = simdjson::padded_string_view(data, size, size + simdjson::SIMDJSON_PADDING);
+      return simdjson_arrow::status{};
+    };
+    st = a.infer ? simdjson_arrow::read_ndjson(nb, &schema, &batches, a.options)
+                 : simdjson_arrow::read_ndjson(a.schema, nb, &batches, a.options);
+  } catch (const std::bad_alloc &) {
+    st.message = "out of memory";
+  }
+  Py_END_ALLOW_THREADS
+  if (!st.ok()) { // simdjson_arrow released the batches
+    return nullptr;
+  }
+  return new_arrow_stream(a.infer ? std::move(schema) : simdjson_arrow::field(a.schema),
+                          std::move(batches));
+}
+
 // Reads the bytes of data (any contiguous buffer, or a str) into an
 // ArrowStream. The buffer is held (a bytearray cannot be resized) while we
 // read it without the GIL. We read a copy of a bytearray or a memoryview,
 // whose bytes another thread could change meanwhile.
 PyObject *read_arrow_input(PyObject *data, ArrowReadArguments &a) {
+  if (input_codec(data) == compressed::codec::zstd) {
+    // A single pass over the frames, if the data allows it. bytes and an mmap
+    // are read in place; a bytearray or a memoryview could change meanwhile.
+    PyObject *source = PyByteArray_Check(data) || PyMemoryView_Check(data)
+                           ? PyBytes_FromObject(data)
+                           : Py_NewRef(data);
+    if (source == nullptr) {
+      return nullptr;
+    }
+    Py_buffer view;
+    if (PyObject_GetBuffer(source, &view, PyBUF_SIMPLE) < 0) {
+      Py_DECREF(source);
+      return nullptr;
+    }
+    PyObject *r = read_arrow_frames(static_cast<const char *>(view.buf), size_t(view.len), a);
+    PyBuffer_Release(&view);
+    Py_DECREF(source);
+    if (r != nullptr || PyErr_Occurred()) {
+      return r;
+    }
+  }
+  if (input_codec(data) != compressed::codec::none) {
+    PyObject *d = decompressed_input(data, a.options.threads);
+    if (d == nullptr) {
+      return nullptr;
+    }
+    PyObject *r = read_arrow(PyBytes_AS_STRING(d), size_t(PyBytes_GET_SIZE(d)), a);
+    Py_DECREF(d);
+    return r;
+  }
   if (PyUnicode_Check(data)) {
     Py_ssize_t len;
     const char *s = PyUnicode_AsUTF8AndSize(data, &len);
@@ -6687,6 +7063,58 @@ PyObject *msgpack_result(const simdjson_msgpack::status &st, bool released, Byte
   return bytes.take(size);
 }
 
+// NDJSON in zstd frames to MessagePack in a single pass: simdjson_msgpack's
+// threads each take a block of frames (as read_arrow_frames), decompress it
+// and convert it at once, and write the output in order, in place, into the
+// bytes object. Returns nullptr, without an exception, when the data is not
+// for this path (as read_arrow_frames).
+PyObject *msgpack_frames(const char *in, size_t n, const simdjson_msgpack::msgpack_options &options) {
+  compressed::Blocks blocks;
+  if (!compressed::plan_blocks(in, n, options.block_size, blocks) || blocks.count() < 2) {
+    return nullptr;
+  }
+  BytesAllocator bytes;
+  const simdjson_msgpack::allocator allocator{BytesAllocator::reallocate,
+                                              BytesAllocator::deallocate, &bytes};
+  simdjson_msgpack::status st;
+  size_t size = 0;
+  bool released = false;
+  Py_BEGIN_ALLOW_THREADS
+  try {
+    compressed::BlockSource source(in, blocks, options.threads);
+    simdjson_msgpack::ndjson_blocks nb;
+    nb.count = blocks.count();
+    // MessagePack is seldom larger than its JSON: one allocation, usually.
+    nb.size_hint = source.size_hint();
+    nb.get = [&](size_t w, size_t b, simdjson::padded_string_view *out) {
+      const char *data;
+      size_t size;
+      const char *e = source.get(w, b, simdjson::SIMDJSON_PADDING, &data, &size);
+      if (e != nullptr) {
+        return simdjson_msgpack::status{e};
+      }
+      *out = simdjson::padded_string_view(data, size, size + simdjson::SIMDJSON_PADDING);
+      return simdjson_msgpack::status{};
+    };
+    simdjson_msgpack::msgpack_writer writer(options, allocator);
+    st = writer.write_ndjson(nb);
+    if (st.ok()) {
+      // Null when the allocator cannot shrink the buffer (it is then lost).
+      released = writer.release(&size) != nullptr;
+      if (!released) {
+        st.message = "out of memory";
+      }
+    }
+  } catch (const std::bad_alloc &) {
+    st.message = "out of memory";
+  }
+  Py_END_ALLOW_THREADS
+  if (!st.ok()) {
+    return nullptr;
+  }
+  return msgpack_result(st, released, bytes, size);
+}
+
 // json_to_msgpack(data, *, ndjson=False, threads=None)
 PyObject *json_to_msgpack(PyObject *, PyObject *args, PyObject *kwargs) {
   Py_ssize_t threads;
@@ -6712,6 +7140,34 @@ PyObject *json_to_msgpack(PyObject *, PyObject *args, PyObject *kwargs) {
   }
   options.threads = given ? size_t(threads) : 1;
   options.block_size = size_t(block_size);
+  OwnedRef decompressed;
+  if (ndjson && input_codec(data) == compressed::codec::zstd) {
+    // A single pass over the frames, if the data allows it (as loads_arrow).
+    PyObject *source = PyByteArray_Check(data) || PyMemoryView_Check(data)
+                           ? PyBytes_FromObject(data)
+                           : Py_NewRef(data);
+    if (source == nullptr) {
+      return nullptr;
+    }
+    Py_buffer view;
+    if (PyObject_GetBuffer(source, &view, PyBUF_SIMPLE) < 0) {
+      Py_DECREF(source);
+      return nullptr;
+    }
+    PyObject *r = msgpack_frames(static_cast<const char *>(view.buf), size_t(view.len), options);
+    PyBuffer_Release(&view);
+    Py_DECREF(source);
+    if (r != nullptr || PyErr_Occurred()) {
+      return r;
+    }
+  }
+  if (input_codec(data) != compressed::codec::none) {
+    decompressed.p = decompressed_input(data, options.threads);
+    if (decompressed.p == nullptr) {
+      return nullptr;
+    }
+    data = decompressed.p;
+  }
   InputBytes in;
   if (!in.get(data, true)) {
     return nullptr;
@@ -6846,6 +7302,14 @@ void raise_minify_error(PyObject *original, PyObject *copy, const char *msg) {
 // memoryview can be written by another thread once the GIL is released, so
 // those are copied first.
 PyObject *minify(PyObject *, PyObject *arg) {
+  OwnedRef decompressed;
+  if (input_codec(arg) != compressed::codec::none) {
+    decompressed.p = decompressed_input(arg, 1);
+    if (decompressed.p == nullptr) {
+      return nullptr;
+    }
+    arg = decompressed.p;
+  }
   const char *buf = nullptr;
   Py_ssize_t len = 0;
   PyObject *copy = nullptr;
@@ -7007,6 +7471,14 @@ PyMethodDef methods[] = {
      "parse(data, /)\n--\n\n"
      "Parse JSON lazily: objects and arrays are returned as read-only views "
      "(Object, Array) whose values are converted on access."},
+    {"decompress", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(decompress)),
+     METH_VARARGS | METH_KEYWORDS,
+     "decompress(data, /, *, max_size=None, threads=None)\n--\n\n"
+     "Decompress gzip or zstd data (detected from its first bytes) to bytes. zstd data made "
+     "of frames that record their size is decompressed on several threads with threads=. "
+     "ValueError if the data is corrupted, or if its decompressed size exceeds max_size."},
+    {"_decompressed", decompressed_private, METH_VARARGS,
+     "Decompress gzip or zstd data; other data is returned as is."},
     {"release", release, METH_NOARGS,
      "Release the simdjson parser and string caches retained by this thread."},
     {nullptr, nullptr, 0, nullptr},
@@ -7166,6 +7638,58 @@ int exec_fastsimdjson(PyObject *module) {
       _Py_SetImmortal(reinterpret_cast<PyObject *>(*t.type));
 #endif
     }
+  }
+  // fetch and load_url: a few lines of Python over urllib.request, which is
+  // imported on the first call, not with the module.
+  static const char url_source[] = R"PY(
+def fetch(url, *, headers=None, timeout=None, max_size=None):
+    """fetch(url, *, headers=None, timeout=None, max_size=None)
+
+Download url (a str or a urllib.request.Request) with urllib.request, asking
+for zstd or gzip (Accept-Encoding: zstd, gzip), and return the body as sent:
+every function of this module reads the compressed bytes. headers are added
+to the request and may replace Accept-Encoding. ValueError if the server
+uses another Content-Encoding, or if the body exceeds max_size bytes."""
+    import urllib.request
+    if isinstance(url, urllib.request.Request):
+        request = url
+    else:
+        request = urllib.request.Request(url)
+    if not request.has_header("Accept-encoding"):
+        request.add_header("Accept-Encoding", "zstd, gzip")
+    for key, value in (headers or {}).items():
+        request.add_header(key, value)
+    args = {} if timeout is None else {"timeout": timeout}
+    with urllib.request.urlopen(request, **args) as response:
+        encoding = (response.headers.get("Content-Encoding") or "identity").strip().lower()
+        if encoding not in ("identity", "gzip", "x-gzip", "zstd"):
+            raise ValueError(f"unsupported Content-Encoding: {encoding}")
+        if max_size is None:
+            return response.read()
+        if max_size < 0:
+            raise ValueError("max_size must be at least 0")
+        data = response.read(max_size + 1)
+        if len(data) > max_size:
+            raise ValueError(f"the response exceeds max_size ({max_size} bytes)")
+        return data
+
+def load_url(url, *, headers=None, timeout=None, max_size=None, threads=None):
+    """load_url(url, *, headers=None, timeout=None, max_size=None, threads=None)
+
+Download url with fetch(), decompress the body if it is gzip or zstd (zstd
+frames on up to threads threads) and parse it like loads(). max_size bounds
+both the bytes downloaded and the decompressed bytes."""
+    data = fetch(url, headers=headers, timeout=timeout, max_size=max_size)
+    data = _decompressed(data, -1 if max_size is None else max_size, threads or 1)
+    return loads(data)
+)PY";
+  {
+    PyObject *globals = PyModule_GetDict(module); // borrowed
+    PyObject *r = PyRun_String(url_source, Py_file_input, globals, globals);
+    if (r == nullptr) {
+      return -1;
+    }
+    Py_DECREF(r);
   }
   // isinstance(x, Mapping) / isinstance(x, Sequence) hold for the views.
   if (register_abc("Mapping", ObjectType) < 0 || register_abc("Sequence", ArrayType) < 0 ||

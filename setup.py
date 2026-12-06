@@ -6,6 +6,17 @@ from setuptools.command.build_ext import build_ext
 DEFINES = [("NDEBUG", None), ("SIMDJSON_ENABLE_NAN_INF", "1"),
            ("SIMDJSON_MSGPACK_EXTERNAL_ZMIJ", "1")]
 
+# gzip and zstd input (src/compressed.h): libdeflate decompresses gzip, and
+# zstd's single-file decoder zstd. They are C, compiled apart from the C++
+# (BuildExt) with their symbols hidden, so that another libdeflate or libzstd
+# in the process cannot take their place.
+C_SOURCES = ["vendor/zstddeclib.c", "vendor/libdeflate/lib/deflate_decompress.c",
+             "vendor/libdeflate/lib/gzip_decompress.c", "vendor/libdeflate/lib/crc32.c",
+             "vendor/libdeflate/lib/utils.c", "vendor/libdeflate/lib/x86/cpu_features.c",
+             "vendor/libdeflate/lib/arm/cpu_features.c"]
+C_DEFINES = [("ZSTDLIB_VISIBLE", ""), ("ZSTDERRORLIB_VISIBLE", ""),
+             ("LIBDEFLATE_EXPORT_SYM", "")]
+
 ext = Extension(
     "fastsimdjson",
     # src/fastsimdjson.cpp includes vendor/simdjson.cpp (a unity build).
@@ -19,10 +30,11 @@ ext = Extension(
              "src/msgpack_unit.cpp"],
     depends=["src/typed.h", "vendor/simdjson.cpp", "vendor/simdjson.h", "vendor/simdutf.h",
              "vendor/zmij.h", "vendor/simdjson_arrow.cpp", "vendor/simdjson_arrow.h",
-             "vendor/simdjson_msgpack.cpp", "vendor/simdjson_msgpack.h"],
-    include_dirs=["vendor"],
+             "vendor/simdjson_msgpack.cpp", "vendor/simdjson_msgpack.h", "src/compressed.h",
+             "vendor/zstd.h", "vendor/libdeflate/libdeflate.h"],
+    include_dirs=["vendor", "vendor/libdeflate"],
     language="c++",
-    define_macros=DEFINES,
+    define_macros=DEFINES + C_DEFINES,
 )
 
 
@@ -30,8 +42,16 @@ class BuildExt(build_ext):
     def build_extensions(self):
         msvc = self.compiler.compiler_type == "msvc"
         args = ["/std:c++17", "/O2", "/EHsc", "/utf-8"] if msvc else ["-std=c++17", "-O3"]
+        # libdeflate uses C11 atomics (stdatomic.h), which MSVC only has with /std:c11.
+        cargs = (["/O2", "/std:c11", "/experimental:c11atomics"] if msvc
+                 else ["-O3", "-fvisibility=hidden", "-Wno-sign-compare"])
+        objects = self.compiler.compile(
+            C_SOURCES, output_dir=self.build_temp, macros=[("NDEBUG", None)] + C_DEFINES,
+            include_dirs=["vendor", "vendor/libdeflate"], extra_postargs=cargs,
+            depends=C_SOURCES)
         for e in self.extensions:
             e.extra_compile_args = args
+            e.extra_objects = objects
         super().build_extensions()
 
 

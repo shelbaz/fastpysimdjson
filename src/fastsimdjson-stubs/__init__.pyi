@@ -1,6 +1,7 @@
 # Type information for fastsimdjson (PEP 561 stub-only package). Python never
 # imports this file: it is read by type checkers (mypy, pyright...) only.
 import json
+from urllib.request import Request
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from typing import Any, Final, Literal, Protocol, TypeVar, final, overload
 
@@ -144,6 +145,32 @@ def dumpb_many(
     threads: int | None = None,
 ) -> bytes: ...
 def minify(data: _Input, /) -> bytes: ...
+def _parse_only(data: bytes, /) -> int: ...  # benchmarks: parse, build nothing; the error code
+
+# Compressed input: every function that reads JSON from bytes, bytearray or
+# memoryview also reads gzip or zstd data, recognized by its first bytes.
+def decompress(
+    data: ReadableBuffer, /, *, max_size: int | None = None, threads: int | None = None
+) -> bytes: ...
+
+def _decompressed(data: ReadableBuffer, max_size: int, threads: int, /) -> Any: ...
+
+# Remote input over urllib.request, asking for zstd or gzip.
+def fetch(
+    url: str | Request,
+    *,
+    headers: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+    max_size: int | None = None,
+) -> bytes: ...
+def load_url(
+    url: str | Request,
+    *,
+    headers: Mapping[str, str] | None = None,
+    timeout: float | None = None,
+    max_size: int | None = None,
+    threads: int | None = None,
+) -> Any: ...
 
 # Streams of documents: an iterator, or with threads= (even None) a list.
 @overload
