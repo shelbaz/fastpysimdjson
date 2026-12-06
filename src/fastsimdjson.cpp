@@ -1,6 +1,9 @@
 // Fast Python binding for simdjson: parse JSON into native Python objects.
 #define PY_SSIZE_T_CLEAN
 #include <Python.h>
+#if PY_VERSION_HEX < 0x030C0000
+#include <structmember.h>
+#endif
 
 // Pyodide's pyconfig.h defines _REENTRANT, which enables threads in simdjson:
 // parse_many would then start a thread, which fails without pthreads, in a
@@ -175,6 +178,7 @@ struct EncodedKey {
   PyObject *key = nullptr;
   PyObject *seen = nullptr;
   uint32_t len = 0;
+  bool ensure_ascii_ok = false; // true iff key is ASCII without 0x7F
   char text[ENCODED_KEY_MAX];
 };
 
@@ -252,6 +256,7 @@ void release_thread_state() {
   delete g_thread_parser.spare;
   g_thread_parser.spare = nullptr;
   g_thread_parser.free_spare_out();
+  compressed::g_cache.release();
   clear_cache(g_thread_parser.key_cache);
   clear_cache(g_thread_parser.value_cache);
   g_thread_parser.clear_encoded_keys();
@@ -294,6 +299,26 @@ inline uint64_t load_u64(const char *p) {
   uint64_t v;
   memcpy(&v, p, 8);
   return v;
+}
+
+// Fast, bounds-safe 32-bit hash for UTF-8 keys (never reads past s + len).
+inline uint32_t hash_bytes32(const char *s, size_t len) {
+  uint64_t h = 0x9E3779B97F4A7C15ULL ^ (len * 0x517CC1B727220A95ULL);
+  size_t i = 0;
+  for (; i + 8 <= len; i += 8) {
+    h = (h ^ load_u64(s + i)) * 0xBF58476D1CE4E5B9ULL;
+  }
+  if (i + 4 <= len) {
+    uint32_t w;
+    memcpy(&w, s + i, 4);
+    h = (h ^ w) * 0xBF58476D1CE4E5B9ULL;
+    i += 4;
+  }
+  for (; i < len; i++) {
+    h = (h ^ uint8_t(s[i])) * 0x94D049BB133111EBULL;
+  }
+  h ^= h >> 32;
+  return uint32_t(h);
 }
 
 // The simdjson string buffer is padded, so reading 8 bytes past the start of
@@ -720,10 +745,11 @@ void reraise_decode_error() {
 // simdjson rejected the document. json.loads decides the outcome: return its
 // value when it accepts the text, or raise its error (JSONDecodeError as our
 // subclass; any other exception, such as UnicodeDecodeError, unchanged).
-PyObject *fallback_loads(PyObject *original) {
+PyObject *fallback_loads(PyObject *original, const char *buf = nullptr, size_t len = 0) {
   // json.loads does not accept memoryview.
-  PyObject *arg = PyMemoryView_Check(original) ? PyBytes_FromObject(original)
-                                               : Py_NewRef(original);
+  PyObject *arg = original == nullptr            ? PyBytes_FromStringAndSize(buf, Py_ssize_t(len))
+                  : PyMemoryView_Check(original) ? PyBytes_FromObject(original)
+                                                 : Py_NewRef(original);
   if (arg == nullptr) {
     return nullptr;
   }
@@ -837,7 +863,7 @@ PyObject *parse_buffer(const char *buf, size_t len, PyObject *original) {
   if (parse_into(g_thread_parser.ptr->doc, buf, len)) {
     // Drop a huge parser before the json.loads rescan allocates again.
     release_large_parser();
-    return fallback_loads(original);
+    return fallback_loads(original, buf, len);
   }
   PyObject *res = build_with_gc_paused(g_thread_parser.ptr->doc, 1); // skip the root entry
   release_large_parser();
@@ -958,10 +984,24 @@ PyObject *decompressed_private(PyObject *, PyObject *args) {
 // decompressed first if they are gzip or zstd.
 template <class F>
 PyObject *with_input_f(PyObject *arg, F &&Parse) {
-  if (PyBytes_Check(arg) ? compressed::detect(PyBytes_AS_STRING(arg),
-                                              size_t(PyBytes_GET_SIZE(arg))) !=
-                               compressed::codec::none
-                         : !PyUnicode_Check(arg) && input_codec(arg) != compressed::codec::none) {
+  if (PyBytes_Check(arg)) {
+    const char *s = PyBytes_AS_STRING(arg);
+    size_t n = size_t(PyBytes_GET_SIZE(arg));
+    compressed::codec c = compressed::detect(s, n);
+    if (c == compressed::codec::none) {
+      return Parse(s, n, arg);
+    }
+    compressed::RawOutput raw(simdjson::SIMDJSON_PADDING);
+    if (!decompress_to_raw(s, n, c, 1, SIZE_MAX, raw)) {
+      return nullptr;
+    }
+    if (raw.buf == nullptr) {
+      return Parse("", 0, nullptr);
+    }
+    memset(raw.buf + raw.size, 0, simdjson::SIMDJSON_PADDING);
+    return Parse(raw.buf, raw.size, nullptr);
+  }
+  if (!PyUnicode_Check(arg) && input_codec(arg) != compressed::codec::none) {
     PyObject *d = decompressed_input(arg, 1);
     if (d == nullptr) {
       return nullptr;
@@ -969,9 +1009,6 @@ PyObject *with_input_f(PyObject *arg, F &&Parse) {
     PyObject *r = Parse(PyBytes_AS_STRING(d), size_t(PyBytes_GET_SIZE(d)), d);
     Py_DECREF(d);
     return r;
-  }
-  if (PyBytes_Check(arg)) {
-    return Parse(PyBytes_AS_STRING(arg), size_t(PyBytes_GET_SIZE(arg)), arg);
   }
   if (PyUnicode_Check(arg)) {
     Py_ssize_t len;
@@ -1023,7 +1060,7 @@ PyObject *parse_typed(const char *buf, size_t len, PyObject *original, PyObject 
   }
   if (parse_into(g_thread_parser.ptr->doc, buf, len)) {
     release_large_parser();
-    PyObject *value = fallback_loads(original);
+    PyObject *value = fallback_loads(original, buf, len);
     if (value == nullptr) {
       return nullptr;
     }
@@ -1124,6 +1161,9 @@ struct DocumentObject {
   bool copied; // made by copy_document, freed by free_copy
 };
 
+struct ObjectIndex;
+struct ArrayIndex;
+
 // fastsimdjson.Object and fastsimdjson.Array.
 struct ProxyObject {
   PyObject_HEAD
@@ -1131,7 +1171,11 @@ struct ProxyObject {
   size_t start; // tape index of '{' or '['
   // Array: (index << 32) | tape position of the element last reached by
   // subscripting (0: none), so that a loop over a[i] is linear.
+  // Object: count of lookups so far (triggers lazy hash index once repeated).
   std::atomic<uint64_t> cursor;
+  // Lazily built lookup index (ObjectIndex* for Object, ArrayIndex* for Array),
+  // published lock-free via compare_exchange_strong and freed in proxy_dealloc.
+  std::atomic<void *> index;
 };
 
 enum IterKind { ITER_ELEMENTS, ITER_KEYS, ITER_VALUES, ITER_ITEMS };
@@ -1168,11 +1212,23 @@ PyObject *new_proxy(PyTypeObject *type, DocumentObject *owner, size_t start) {
   p->owner = owner;
   p->start = start;
   new (&p->cursor) std::atomic<uint64_t>(0);
+  new (&p->index) std::atomic<void *>(nullptr);
   return reinterpret_cast<PyObject *>(p);
 }
 
 // The value at tape index i: a proxy for a container, a Python object
-// otherwise.
+// otherwise (reusing an existing Builder to avoid repeated TLS loads).
+inline PyObject *value_at_with(DocumentObject *owner, Builder &b, size_t i) {
+  switch (uint8_t(b.tape[i] >> 56)) {
+  case '{':
+    return new_proxy(ObjectType, owner, i);
+  case '[':
+    return new_proxy(ArrayType, owner, i);
+  default:
+    return b.build(i);
+  }
+}
+
 PyObject *value_at(DocumentObject *owner, size_t i) {
   switch (uint8_t(tape_of(owner)[i] >> 56)) {
   case '{':
@@ -1214,13 +1270,157 @@ size_t walk_to(const uint64_t *tape, size_t i, size_t j, size_t k, size_t end) {
   return i < end ? i : 0;
 }
 
+// Open-addressed hash index for repeated key lookups on large Object views.
+// Stores the first occurrence of each key, matching linear-scan semantics.
+struct ObjectIndex {
+  struct Slot {
+    uint32_t hash;
+    uint32_t val; // tape index of value (key is at val - 1); 0 means empty
+  };
+  std::unique_ptr<Slot[]> slots;
+  size_t mask = 0;
+
+  size_t find(const uint64_t *tape, const uint8_t *strings, const char *key, size_t len) const {
+    uint32_t h = hash_bytes32(key, len);
+    for (size_t pos = h & mask;; pos = (pos + 1) & mask) {
+      const Slot &sl = slots[pos];
+      if (sl.val == 0) {
+        return 0;
+      }
+      if (sl.hash == h) {
+        size_t idx = size_t(tape[sl.val - 1] & simdjson::internal::JSON_VALUE_MASK);
+        uint32_t l;
+        memcpy(&l, strings + idx, sizeof(l));
+        if (l == len && memcmp(strings + idx + sizeof(uint32_t), key, len) == 0) {
+          return sl.val;
+        }
+      }
+    }
+  }
+};
+
+FSJ_NOINLINE ObjectIndex *build_object_index(const uint64_t *tape, const uint8_t *strings,
+                                             size_t start, size_t count) {
+  size_t cap = 32;
+  while (cap < count * 2) {
+    if (cap > (SIZE_MAX >> 1)) {
+      return nullptr;
+    }
+    cap <<= 1;
+  }
+  std::unique_ptr<ObjectIndex> idx(new (std::nothrow) ObjectIndex());
+  if (!idx) {
+    return nullptr;
+  }
+  idx->slots.reset(new (std::nothrow) ObjectIndex::Slot[cap]{});
+  if (!idx->slots) {
+    return nullptr;
+  }
+  idx->mask = cap - 1;
+  size_t end = close_of(tape, start);
+  for (size_t i = start + 1; i < end; i = skip(tape, i + 1)) {
+    size_t off = size_t(tape[i] & simdjson::internal::JSON_VALUE_MASK);
+    uint32_t l;
+    memcpy(&l, strings + off, sizeof(l));
+    const char *ks = reinterpret_cast<const char *>(strings + off + sizeof(uint32_t));
+    uint32_t h = hash_bytes32(ks, l);
+    for (size_t pos = h & idx->mask;; pos = (pos + 1) & idx->mask) {
+      ObjectIndex::Slot &sl = idx->slots[pos];
+      if (sl.val == 0) {
+        sl.hash = h;
+        sl.val = uint32_t(i + 1);
+        break;
+      }
+      if (sl.hash == h) {
+        size_t prev_off = size_t(tape[sl.val - 1] & simdjson::internal::JSON_VALUE_MASK);
+        uint32_t pl;
+        memcpy(&pl, strings + prev_off, sizeof(pl));
+        if (pl == l && memcmp(strings + prev_off + sizeof(uint32_t), ks, l) == 0) {
+          break; // keep first occurrence
+        }
+      }
+    }
+  }
+  return idx.release();
+}
+
+// Strided tape-offset index for random indexing on large Array views.
+struct ArrayIndex {
+  std::unique_ptr<uint32_t[]> offsets;
+  size_t count = 0;
+  uint32_t shift = 0; // stride = 1 << shift
+
+  inline size_t at(const uint64_t *tape, size_t k) const {
+    if (k >= count) {
+      return 0;
+    }
+    size_t pos = offsets[k >> shift];
+    size_t rem = k & ((size_t(1) << shift) - 1);
+    while (rem-- > 0) {
+      pos = skip(tape, pos);
+    }
+    return pos;
+  }
+};
+
+FSJ_NOINLINE ArrayIndex *build_array_index(const uint64_t *tape, size_t start, size_t count) {
+  uint32_t shift = count <= 4096 ? 0 : count <= (1u << 20) ? 3 : 4;
+  size_t step = size_t(1) << shift;
+  size_t entries = (count + step - 1) >> shift;
+  std::unique_ptr<ArrayIndex> idx(new (std::nothrow) ArrayIndex());
+  if (!idx) {
+    return nullptr;
+  }
+  idx->offsets.reset(new (std::nothrow) uint32_t[entries]);
+  if (!idx->offsets) {
+    return nullptr;
+  }
+  idx->count = count;
+  idx->shift = shift;
+  size_t end = close_of(tape, start);
+  size_t pos = start + 1;
+  size_t k = 0;
+  size_t mask = step - 1;
+  for (; k < count && pos < end; k++, pos = skip(tape, pos)) {
+    if ((k & mask) == 0) {
+      idx->offsets[k >> shift] = uint32_t(pos);
+    }
+  }
+  idx->count = k;
+  return idx.release();
+}
+
 // Tape index of element k of the array a, or 0.
 size_t find_index(ProxyObject *a, size_t k) {
   const uint64_t *tape = tape_of(a->owner);
+  auto *idx = static_cast<ArrayIndex *>(a->index.load(std::memory_order_acquire));
+  if (idx != nullptr) {
+    return idx->at(tape, k);
+  }
   uint64_t c = a->cursor.load(std::memory_order_relaxed);
-  bool resume = c != 0 && size_t(c >> 32) <= k;
+  size_t prev_k = size_t(c >> 32);
+  // A backward jump to a non-trivial index on a larger array: build a strided
+  // offset index once so random access becomes O(1) instead of O(N).
+  if (c != 0 && prev_k > k && k >= 16) {
+    size_t count = count_of(tape, a->start);
+    if (count >= 32) {
+      ArrayIndex *built = build_array_index(tape, a->start, count);
+      if (built != nullptr) {
+        void *expected = nullptr;
+        if (a->index.compare_exchange_strong(expected, built, std::memory_order_release,
+                                             std::memory_order_acquire)) {
+          idx = built;
+        } else {
+          delete built;
+          idx = static_cast<ArrayIndex *>(expected);
+        }
+        return idx->at(tape, k);
+      }
+    }
+  }
+  bool resume = c != 0 && prev_k <= k;
   size_t i = walk_to(tape, resume ? size_t(c & 0xFFFFFFFF) : a->start + 1,
-                     resume ? size_t(c >> 32) : 0, k, close_of(tape, a->start));
+                     resume ? prev_k : 0, k, close_of(tape, a->start));
   if (i != 0) {
     a->cursor.store((uint64_t(k) << 32) | i, std::memory_order_relaxed);
   }
@@ -1309,7 +1509,7 @@ struct FieldStep {
   PyObject *name;  // the token as a str (documents that json decoded)
 };
 
-// The pointers as a tree, for the On-Demand walk (see od_walk): a node per
+// The pointers as a tree, for the On-Demand and DOM walks: a node per
 // step, its children the next steps, and the fields that end there.
 struct FieldNode {
   std::string key;
@@ -1317,6 +1517,7 @@ struct FieldNode {
   std::vector<size_t> ends;    // the fields whose pointer ends here
   std::vector<FieldNode> kids;
   size_t index_kids = 0;       // kids whose step is an array index
+  bool any_kid_has_backslash = false;
 };
 
 struct Fields {
@@ -1443,6 +1644,9 @@ Fields *compile_fields(PyObject *spec, PyObject *dflt) {
         next->key = step.key;
         next->index = step.index;
         node->index_kids += step.index != SIZE_MAX;
+        if (step.key.find('\\') != std::string::npos) {
+          node->any_kid_has_backslash = true;
+        }
       }
       node = next;
     }
@@ -1464,61 +1668,111 @@ Fields *compile_fields(PyObject *spec, PyObject *dflt) {
   return f;
 }
 
+// Walks the DOM tape at index i following the compiled FieldNode tree in a
+// single pass over each object or array (first occurrence wins for duplicate keys).
+bool extract_dom_walk(const uint64_t *tape, const uint8_t *strings, Builder &b, size_t i,
+                      const FieldNode &node, PyObject **out) {
+  if (!node.ends.empty()) {
+    size_t pos = i;
+    PyObject *v = b.build(pos);
+    if (v == nullptr) {
+      return false;
+    }
+    for (size_t k = 0; k < node.ends.size(); k++) {
+      out[node.ends[k]] = k == 0 ? v : Py_NewRef(v);
+    }
+  }
+  size_t nk = node.kids.size();
+  if (nk == 0) {
+    return true;
+  }
+  uint8_t type = uint8_t(tape[i] >> 56);
+  if (type == '{') {
+    uint64_t taken_mask = 0;
+    std::vector<uint8_t> taken_big;
+    if (nk > 64) {
+      taken_big.assign(nk, 0);
+    }
+    size_t left = nk;
+    size_t end = close_of(tape, i);
+    for (size_t j = i + 1; j < end && left > 0; j = skip(tape, j + 1)) {
+      size_t off = size_t(tape[j] & simdjson::internal::JSON_VALUE_MASK);
+      uint32_t l;
+      memcpy(&l, strings + off, sizeof(l));
+      const char *ks = reinterpret_cast<const char *>(strings + off + sizeof(uint32_t));
+      for (size_t k = 0; k < nk; k++) {
+        bool already = nk <= 64 ? ((taken_mask >> k) & 1) != 0 : taken_big[k] != 0;
+        if (!already && node.kids[k].key.size() == l &&
+            memcmp(node.kids[k].key.data(), ks, l) == 0) {
+          if (nk <= 64) {
+            taken_mask |= (uint64_t(1) << k);
+          } else {
+            taken_big[k] = 1;
+          }
+          if (!extract_dom_walk(tape, strings, b, j + 1, node.kids[k], out)) {
+            return false;
+          }
+          left--;
+          break;
+        }
+      }
+    }
+  } else if (type == '[' && node.index_kids > 0) {
+    size_t left = node.index_kids;
+    size_t end = close_of(tape, i);
+    size_t idx = 0;
+    for (size_t j = i + 1; j < end && left > 0; j = skip(tape, j), idx++) {
+      for (size_t k = 0; k < nk; k++) {
+        if (node.kids[k].index == idx) {
+          if (!extract_dom_walk(tape, strings, b, j, node.kids[k], out)) {
+            return false;
+          }
+          left--;
+          break;
+        }
+      }
+    }
+  }
+  return true;
+}
+
 // The fields of the document on the tape (root at index 1).
 PyObject *extract_fields(const document &doc, const Fields &f) {
   const uint64_t *tape = doc.tape.get();
   const uint8_t *strings = doc.string_buf.get();
   Builder b(doc);
   size_t n = f.paths.size();
-  PyObject *tuple = f.single ? nullptr : PyTuple_New(Py_ssize_t(n));
-  if (!f.single && tuple == nullptr) {
+  PyObject *stack[16];
+  std::vector<PyObject *> heap;
+  PyObject **out = stack;
+  if (n > 16) {
+    heap.resize(n);
+    out = heap.data();
+  }
+  std::fill(out, out + n, nullptr);
+  if (!extract_dom_walk(tape, strings, b, 1, f.root, out)) {
+    for (size_t k = 0; k < n; k++) {
+      Py_XDECREF(out[k]);
+    }
     return nullptr;
   }
-  // pos[d]: tape index reached after d steps of the previous path, which
-  // reached `reached` steps; paths that share a prefix walk it once.
-  size_t stack[16];
-  std::vector<size_t> heap;
-  size_t *pos = stack;
-  if (f.depth + 1 > 16) {
-    heap.resize(f.depth + 1);
-    pos = heap.data();
+  for (size_t k = 0; k < n; k++) {
+    if (out[k] == nullptr) {
+      out[k] = Py_NewRef(f.dflt);
+    }
   }
-  pos[0] = 1;
-  size_t reached = 0;
-  for (size_t p = 0; p < n; p++) {
-    const std::vector<FieldStep> &path = f.paths[p];
-    size_t d = std::min(f.shared[p], reached);
-    size_t i = pos[d];
-    for (; d < path.size(); d++) {
-      uint8_t type = uint8_t(tape[i] >> 56);
-      const FieldStep &s = path[d];
-      if (type == '{') {
-        i = find_key_in(tape, strings, i, s.key.data(), s.key.size());
-      } else if (type == '[' && s.index != SIZE_MAX) {
-        i = walk_to(tape, i + 1, 0, s.index, close_of(tape, i));
-      } else {
-        i = 0;
-      }
-      if (i == 0) {
-        break;
-      }
-      pos[d + 1] = i;
+  if (f.single) {
+    return out[0];
+  }
+  PyObject *tuple = PyTuple_New(Py_ssize_t(n));
+  if (tuple == nullptr) {
+    for (size_t k = 0; k < n; k++) {
+      Py_DECREF(out[k]);
     }
-    reached = d;
-    PyObject *v;
-    if (d == path.size()) {
-      v = b.build(i);
-      if (v == nullptr) {
-        Py_XDECREF(tuple);
-        return nullptr;
-      }
-    } else {
-      v = Py_NewRef(f.dflt);
-    }
-    if (f.single) {
-      return v;
-    }
-    PyTuple_SET_ITEM(tuple, Py_ssize_t(p), v);
+    return nullptr;
+  }
+  for (size_t k = 0; k < n; k++) {
+    PyTuple_SET_ITEM(tuple, Py_ssize_t(k), out[k]);
   }
   return tuple;
 }
@@ -1605,7 +1859,16 @@ inline ProxyObject *proxy(PyObject *self) {
 
 void proxy_dealloc(PyObject *self) {
   PyTypeObject *tp = Py_TYPE(self);
-  Py_DECREF(proxy(self)->owner);
+  ProxyObject *p = proxy(self);
+  void *idx = p->index.load(std::memory_order_relaxed);
+  if (idx != nullptr) {
+    if (tp == ObjectType) {
+      delete static_cast<ObjectIndex *>(idx);
+    } else {
+      delete static_cast<ArrayIndex *>(idx);
+    }
+  }
+  Py_DECREF(p->owner);
   PyObject_Free(self);
   Py_DECREF(tp);
 }
@@ -1645,16 +1908,47 @@ size_t object_lookup(PyObject *self, PyObject *key) {
     return 0;
   }
   Py_ssize_t len;
-  const char *s = PyUnicode_AsUTF8AndSize(key, &len);
-  if (s == nullptr) {
-    // Lone surrogates cannot be encoded, and cannot be keys of a document.
-    if (!PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
-      return size_t(-1);
+  const char *s;
+  if (PyUnicode_IS_COMPACT_ASCII(key)) {
+    s = static_cast<const char *>(PyUnicode_DATA(key));
+    len = PyUnicode_GET_LENGTH(key);
+  } else {
+    s = PyUnicode_AsUTF8AndSize(key, &len);
+    if (s == nullptr) {
+      // Lone surrogates cannot be encoded, and cannot be keys of a document.
+      if (!PyErr_ExceptionMatches(PyExc_UnicodeEncodeError)) {
+        return size_t(-1);
+      }
+      PyErr_Clear();
+      return 0;
     }
-    PyErr_Clear();
-    return 0;
   }
-  return find_key(proxy(self)->owner, proxy(self)->start, s, size_t(len));
+  ProxyObject *p = proxy(self);
+  const uint64_t *tape = tape_of(p->owner);
+  const uint8_t *strings = p->owner->doc->string_buf.get();
+  auto *idx = static_cast<ObjectIndex *>(p->index.load(std::memory_order_acquire));
+  if (idx != nullptr) {
+    return idx->find(tape, strings, s, size_t(len));
+  }
+  uint64_t lookups = p->cursor.fetch_add(1, std::memory_order_relaxed);
+  if (lookups >= 2) {
+    size_t count = count_of(tape, p->start);
+    if (count >= 16) {
+      ObjectIndex *built = build_object_index(tape, strings, p->start, count);
+      if (built != nullptr) {
+        void *expected = nullptr;
+        if (p->index.compare_exchange_strong(expected, built, std::memory_order_release,
+                                             std::memory_order_acquire)) {
+          idx = built;
+        } else {
+          delete built;
+          idx = static_cast<ObjectIndex *>(expected);
+        }
+        return idx->find(tape, strings, s, size_t(len));
+      }
+    }
+  }
+  return find_key_in(tape, strings, p->start, s, size_t(len));
 }
 
 PyObject *object_subscript(PyObject *self, PyObject *key) {
@@ -1756,16 +2050,46 @@ PyObject *array_subscript(PyObject *self, PyObject *key) {
     }
     Py_ssize_t n = PySlice_AdjustIndices(proxy_length(self), &start, &stop, step);
     PyObject *list = PyList_New(n);
-    if (list == nullptr) {
-      return nullptr;
+    if (list == nullptr || n == 0) {
+      return list;
     }
-    for (Py_ssize_t j = 0, k = start; j < n; j++, k += step) {
-      PyObject *v = array_item(self, k);
+    ProxyObject *a = proxy(self);
+    Builder b(*a->owner->doc);
+    const uint64_t *tape = b.tape;
+    if (step > 0) {
+      size_t pos = find_index(a, size_t(start));
+      for (Py_ssize_t j = 0; j < n; j++) {
+        PyObject *v = value_at_with(a->owner, b, pos);
+        if (v == nullptr) {
+          Py_DECREF(list);
+          return nullptr;
+        }
+        PyList_SET_ITEM(list, j, v);
+        if (j + 1 < n) {
+          for (Py_ssize_t s = 0; s < step; s++) {
+            pos = skip(tape, pos);
+          }
+        }
+      }
+      return list;
+    }
+    // Negative step: walk forward once from the lowest needed index to start,
+    // filling the list backwards so reverse slicing stays O(N) instead of O(N^2).
+    Py_ssize_t lo = start + (n - 1) * step;
+    Py_ssize_t stride = -step;
+    size_t pos = find_index(a, size_t(lo));
+    for (Py_ssize_t j = n - 1; j >= 0; j--) {
+      PyObject *v = value_at_with(a->owner, b, pos);
       if (v == nullptr) {
         Py_DECREF(list);
         return nullptr;
       }
       PyList_SET_ITEM(list, j, v);
+      if (j > 0) {
+        for (Py_ssize_t s = 0; s < stride; s++) {
+          pos = skip(tape, pos);
+        }
+      }
     }
     return list;
   }
@@ -1913,7 +2237,7 @@ PyObject *parse_lazy_buffer(const char *buf, size_t len, PyObject *original) {
   release_large_parser();
   if (err) {
     give_back(d);
-    return fallback_loads(original);
+    return fallback_loads(original, buf, len);
   }
   return view_of(d);
 }
@@ -1947,8 +2271,6 @@ inline PyObject *list_item(PyObject *list, Py_ssize_t i) {
   return Py_NewRef(PyList_GET_ITEM(list, i));
 #endif
 }
-
-const char HEX_DIGITS[] = "0123456789abcdef";
 
 // Growable output buffer. Callers reserve the worst case for a value, then
 // write without checks. Allocation failure throws std::bad_alloc, caught in
@@ -2283,38 +2605,6 @@ inline void append_i64(OutBuf &out, long long v) {
   out.len += size_t(write_u64(q, u) - p);
 }
 
-// Writes the JSON escape of c at p (at most 12 bytes); returns the new end.
-inline char *write_escaped(char *p, uint32_t c) {
-  char short_form = 0;
-  switch (c) {
-  case '"': short_form = '"'; break;
-  case '\\': short_form = '\\'; break;
-  case '\b': short_form = 'b'; break;
-  case '\f': short_form = 'f'; break;
-  case '\n': short_form = 'n'; break;
-  case '\r': short_form = 'r'; break;
-  case '\t': short_form = 't'; break;
-  default: break;
-  }
-  if (short_form != 0) {
-    p[0] = '\\';
-    p[1] = short_form;
-    return p + 2;
-  }
-  if (c >= 0x10000) {
-    c -= 0x10000;
-    p = write_escaped(p, 0xD800 | (c >> 10));
-    return write_escaped(p, 0xDC00 | (c & 0x3FF));
-  }
-  p[0] = '\\';
-  p[1] = 'u';
-  p[2] = HEX_DIGITS[(c >> 12) & 0xF];
-  p[3] = HEX_DIGITS[(c >> 8) & 0xF];
-  p[4] = HEX_DIGITS[(c >> 4) & 0xF];
-  p[5] = HEX_DIGITS[c & 0xF];
-  return p + 6;
-}
-
 // The ASCII characters that need an escape: control characters, '"', '\',
 // and DEL when escape_del (json with ensure_ascii escapes all but ' '..'~').
 inline bool byte_needs_escape(uint8_t c, bool escape_del) {
@@ -2628,21 +2918,342 @@ inline bool wide_needs_escape(int kind, const void *data, size_t n) {
                                         : wide_needs_escape(static_cast<const uint32_t *>(data), n);
 }
 
+// Two lowercase hex digits per byte, for fast \uXXXX formatting.
+struct HexPairsTable {
+  char pair[256][2] = {};
+  constexpr HexPairsTable() {
+    const char *hex = "0123456789abcdef";
+    for (int i = 0; i < 256; i++) {
+      pair[i][0] = hex[i >> 4];
+      pair[i][1] = hex[i & 0xF];
+    }
+  }
+};
+constexpr HexPairsTable HEX_PAIRS;
+
+inline char *write_u_hex4(char *p, uint32_t c) {
+  p[0] = '\\';
+  p[1] = 'u';
+  memcpy(p + 2, HEX_PAIRS.pair[(c >> 8) & 0xFF], 2);
+  memcpy(p + 4, HEX_PAIRS.pair[c & 0xFF], 2);
+  return p + 6;
+}
+
+inline char *write_non_ascii_escape(char *p, uint32_t c) {
+  if (c < 0x10000) {
+    return write_u_hex4(p, c);
+  }
+  c -= 0x10000;
+  p = write_u_hex4(p, 0xD800 | (c >> 10));
+  return write_u_hex4(p, 0xDC00 | (c & 0x3FF));
+}
+
+// Writes code units s[0, len) with every non-ASCII or escapable ASCII char
+// escaped (ensure_ascii=True). p must have room for 12 * len + 16 bytes.
+inline char *write_ascii_escaped_u8(char *p, const uint8_t *s, size_t len) {
+  size_t i = 0;
+#if FSJ_NEON
+  while (i + 16 <= len) {
+    uint8x16_t v = vld1q_u8(s + i);
+    // Signed < 0x20 catches both 0x00..0x1F and 0x80..0xFF in one instruction.
+    uint8x16_t bad = vorrq_u8(
+        vorrq_u8(vcltq_s8(vreinterpretq_s8_u8(v), vdupq_n_s8(0x20)), vceqq_u8(v, vdupq_n_u8(0x7F))),
+        vorrq_u8(vceqq_u8(v, vdupq_n_u8('"')), vceqq_u8(v, vdupq_n_u8('\\'))));
+    if (vmaxvq_u8(bad) == 0) {
+      vst1q_u8(reinterpret_cast<uint8_t *>(p), v);
+      p += 16;
+      i += 16;
+      continue;
+    }
+    for (size_t end = i + 16; i < end; i++) {
+      uint8_t c = s[i];
+      if (c >= 0x80) {
+        p = write_u_hex4(p, c);
+      } else if (byte_needs_escape(c, true)) {
+        p = write_escaped_ascii(p, c);
+      } else {
+        *p++ = char(c);
+      }
+    }
+  }
+#elif FSJ_SSE2
+  const __m128i space = _mm_set1_epi8(0x20);
+  const __m128i del = _mm_set1_epi8(0x7F);
+  const __m128i quote = _mm_set1_epi8('"');
+  const __m128i bslash = _mm_set1_epi8('\\');
+  while (i + 16 <= len) {
+    __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s + i));
+    __m128i bad = _mm_or_si128(
+        _mm_or_si128(_mm_cmplt_epi8(v, space), _mm_cmpeq_epi8(v, del)),
+        _mm_or_si128(_mm_cmpeq_epi8(v, quote), _mm_cmpeq_epi8(v, bslash)));
+    if (_mm_movemask_epi8(bad) == 0) {
+      _mm_storeu_si128(reinterpret_cast<__m128i *>(p), v);
+      p += 16;
+      i += 16;
+      continue;
+    }
+    for (size_t end = i + 16; i < end; i++) {
+      uint8_t c = s[i];
+      if (c >= 0x80) {
+        p = write_u_hex4(p, c);
+      } else if (byte_needs_escape(c, true)) {
+        p = write_escaped_ascii(p, c);
+      } else {
+        *p++ = char(c);
+      }
+    }
+  }
+#endif
+  for (; i < len; i++) {
+    uint8_t c = s[i];
+    if (c >= 0x80) {
+      p = write_u_hex4(p, c);
+    } else if (byte_needs_escape(c, true)) {
+      p = write_escaped_ascii(p, c);
+    } else {
+      *p++ = char(c);
+    }
+  }
+  return p;
+}
+
+inline char *write_ascii_escaped_u16(char *p, const uint16_t *s, size_t len) {
+  size_t i = 0;
+#if FSJ_NEON
+  while (i + 8 <= len) {
+    uint16x8_t v = vld1q_u16(s + i);
+    uint16x8_t bad = vorrq_u16(
+        vorrq_u16(vcleq_u16(v, vdupq_n_u16(0x1F)), vcgeq_u16(v, vdupq_n_u16(0x7F))),
+        vorrq_u16(vceqq_u16(v, vdupq_n_u16('"')), vceqq_u16(v, vdupq_n_u16('\\'))));
+    if (vmaxvq_u16(bad) == 0) {
+      vst1_u8(reinterpret_cast<uint8_t *>(p), vmovn_u16(v));
+      p += 8;
+      i += 8;
+      continue;
+    }
+    for (size_t end = i + 8; i < end; i++) {
+      uint16_t c = s[i];
+      if (c >= 0x80) {
+        p = write_u_hex4(p, c);
+      } else if (byte_needs_escape(uint8_t(c), true)) {
+        p = write_escaped_ascii(p, uint8_t(c));
+      } else {
+        *p++ = char(c);
+      }
+    }
+  }
+#elif FSJ_SSE2
+  const __m128i hi_mask = _mm_set1_epi16(static_cast<short>(0xFF80));
+  const __m128i space = _mm_set1_epi8(0x20);
+  const __m128i del = _mm_set1_epi8(0x7F);
+  const __m128i quote = _mm_set1_epi8('"');
+  const __m128i bslash = _mm_set1_epi8('\\');
+  while (i + 8 <= len) {
+    __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s + i));
+    if (_mm_movemask_epi8(_mm_cmpeq_epi16(_mm_and_si128(v, hi_mask), _mm_setzero_si128())) == 0xFFFF) {
+      __m128i b = _mm_packus_epi16(v, v);
+      __m128i bad = _mm_or_si128(
+          _mm_or_si128(_mm_cmplt_epi8(b, space), _mm_cmpeq_epi8(b, del)),
+          _mm_or_si128(_mm_cmpeq_epi8(b, quote), _mm_cmpeq_epi8(b, bslash)));
+      if ((_mm_movemask_epi8(bad) & 0xFF) == 0) {
+        _mm_storel_epi64(reinterpret_cast<__m128i *>(p), b);
+        p += 8;
+        i += 8;
+        continue;
+      }
+    }
+    for (size_t end = i + 8; i < end; i++) {
+      uint16_t c = s[i];
+      if (c >= 0x80) {
+        p = write_u_hex4(p, c);
+      } else if (byte_needs_escape(uint8_t(c), true)) {
+        p = write_escaped_ascii(p, uint8_t(c));
+      } else {
+        *p++ = char(c);
+      }
+    }
+  }
+#endif
+  for (; i < len; i++) {
+    uint16_t c = s[i];
+    if (c >= 0x80) {
+      p = write_u_hex4(p, c);
+    } else if (byte_needs_escape(uint8_t(c), true)) {
+      p = write_escaped_ascii(p, uint8_t(c));
+    } else {
+      *p++ = char(c);
+    }
+  }
+  return p;
+}
+
+inline char *write_ascii_escaped_u32(char *p, const uint32_t *s, size_t len) {
+  size_t i = 0;
+#if FSJ_NEON
+  while (i + 8 <= len) {
+    uint32x4_t v0 = vld1q_u32(s + i);
+    uint32x4_t v1 = vld1q_u32(s + i + 4);
+    uint32x4_t hi = vorrq_u32(v0, v1);
+    if (vmaxvq_u32(vshrq_n_u32(hi, 7)) == 0) {
+      uint8x8_t u8 = vmovn_u16(vcombine_u16(vmovn_u32(v0), vmovn_u32(v1)));
+      uint8x8_t bad = vorr_u8(
+          vorr_u8(vcle_u8(u8, vdup_n_u8(0x1F)), vceq_u8(u8, vdup_n_u8(0x7F))),
+          vorr_u8(vceq_u8(u8, vdup_n_u8('"')), vceq_u8(u8, vdup_n_u8('\\'))));
+      if (vmaxv_u8(bad) == 0) {
+        vst1_u8(reinterpret_cast<uint8_t *>(p), u8);
+        p += 8;
+        i += 8;
+        continue;
+      }
+    }
+    for (size_t end = i + 8; i < end; i++) {
+      uint32_t c = s[i];
+      if (c >= 0x80) {
+        p = write_non_ascii_escape(p, c);
+      } else if (byte_needs_escape(uint8_t(c), true)) {
+        p = write_escaped_ascii(p, uint8_t(c));
+      } else {
+        *p++ = char(c);
+      }
+    }
+  }
+#elif FSJ_SSE2
+  const __m128i hi_mask = _mm_set1_epi32(static_cast<int>(0xFFFFFF80));
+  const __m128i space = _mm_set1_epi8(0x20);
+  const __m128i del = _mm_set1_epi8(0x7F);
+  const __m128i quote = _mm_set1_epi8('"');
+  const __m128i bslash = _mm_set1_epi8('\\');
+  while (i + 8 <= len) {
+    __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s + i));
+    __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(s + i + 4));
+    __m128i hi = _mm_or_si128(v0, v1);
+    if (_mm_movemask_epi8(_mm_cmpeq_epi32(_mm_and_si128(hi, hi_mask), _mm_setzero_si128())) == 0xFFFF) {
+      __m128i u16 = _mm_packs_epi32(v0, v1);
+      __m128i b = _mm_packus_epi16(u16, u16);
+      __m128i bad = _mm_or_si128(
+          _mm_or_si128(_mm_cmplt_epi8(b, space), _mm_cmpeq_epi8(b, del)),
+          _mm_or_si128(_mm_cmpeq_epi8(b, quote), _mm_cmpeq_epi8(b, bslash)));
+      if ((_mm_movemask_epi8(bad) & 0xFF) == 0) {
+        _mm_storel_epi64(reinterpret_cast<__m128i *>(p), b);
+        p += 8;
+        i += 8;
+        continue;
+      }
+    }
+    for (size_t end = i + 8; i < end; i++) {
+      uint32_t c = s[i];
+      if (c >= 0x80) {
+        p = write_non_ascii_escape(p, c);
+      } else if (byte_needs_escape(uint8_t(c), true)) {
+        p = write_escaped_ascii(p, uint8_t(c));
+      } else {
+        *p++ = char(c);
+      }
+    }
+  }
+#endif
+  for (; i < len; i++) {
+    uint32_t c = s[i];
+    if (c >= 0x80) {
+      p = write_non_ascii_escape(p, c);
+    } else if (byte_needs_escape(uint8_t(c), true)) {
+      p = write_escaped_ascii(p, uint8_t(c));
+    } else {
+      *p++ = char(c);
+    }
+  }
+  return p;
+}
+
+// The most UTF-8 bytes the text of the str s (not ASCII) can take.
+inline size_t utf8_max_length(PyObject *s) {
+  int kind = PyUnicode_KIND(s);
+  return size_t(PyUnicode_GET_LENGTH(s)) *
+         (kind == PyUnicode_1BYTE_KIND ? 2 : kind == PyUnicode_2BYTE_KIND ? 3 : 4);
+}
+
+// Writes the text of the str s (not ASCII) to dst as UTF-8, with simdutf;
+// dst has room for utf8_max_length(s) bytes. Returns the length, or -1 when
+// s holds a surrogate (as PyUnicode_AsUTF8AndSize, which fails then; no
+// exception is set). Unlike PyUnicode_AsUTF8AndSize, it leaves no UTF-8 copy
+// on the str: a str built for one serialization would carry it for nothing.
+FSJ_NOINLINE Py_ssize_t str_to_utf8(PyObject *s, char *dst) {
+  size_t len = size_t(PyUnicode_GET_LENGTH(s));
+  const void *data = PyUnicode_DATA(s);
+  size_t n;
+  switch (PyUnicode_KIND(s)) {
+  case PyUnicode_1BYTE_KIND:
+    return Py_ssize_t(simdutf::convert_latin1_to_utf8(static_cast<const char *>(data), len, dst));
+  case PyUnicode_2BYTE_KIND: {
+    // simdutf would join a high and a low surrogate (two code points in a
+    // str) into one character: any surrogate is an error.
+    const uint16_t *u = static_cast<const uint16_t *>(data);
+    bool surrogate = false;
+    for (size_t i = 0; i < len; i++) {
+      surrogate |= (u[i] & 0xF800) == 0xD800;
+    }
+    if (surrogate) {
+      return -1;
+    }
+    n = simdutf::convert_utf16_to_utf8(static_cast<const char16_t *>(data), len, dst);
+    break;
+  }
+  default:
+    n = simdutf::convert_utf32_to_utf8(static_cast<const char32_t *>(data), len, dst);
+    break;
+  }
+  return n == 0 && len != 0 ? -1 : Py_ssize_t(n); // simdutf rejects surrogates in UTF-32
+}
+
+// The index of the first byte of s[0, n) that needs an escape (no DEL), or n.
+inline size_t first_escape(const char *s, size_t n) {
+  size_t i = 0;
+#if FSJ_SSE2 || FSJ_NEON
+  for (; i + 16 <= n; i += 16) {
+    auto mask = escape_mask16(s + i, false);
+    if (mask != 0) {
+#if FSJ_SSE2
+      return i + size_t(ctz64(mask));
+#else
+      return i + size_t(ctz64(mask)) / 4;
+#endif
+    }
+  }
+#else
+  // No SIMD: skip 8 bytes at a time; the byte loop below finds the exact one.
+  while (i + 8 <= n && !word_needs_escape(load_u64(s + i), false)) {
+    i += 8;
+  }
+#endif
+  while (i < n && !byte_needs_escape(uint8_t(s[i]), false)) {
+    i++;
+  }
+  return i;
+}
+
 // Stream: dump, which writes the output in chunks; dumps does not, and
 // its loops have no check for it.
 template <bool Stream> struct EncoderT {
+  enum SepMode : uint8_t { SEP_DEFAULT = 0, SEP_COMPACT = 1, SEP_CUSTOM = 2 };
+
   OutBuf out;
+  EncodedKey *keys = g_thread_parser.encoded_keys; // fetched once: TLS is slow
   bool ensure_ascii = true;
   bool ascii_output = true; // ensure_ascii, and ASCII separators and indent
   bool allow_nan = true;
   bool sort_keys = false;
+  bool borrowed = false; // !Stream, no default_fn, GIL held: no per-item refcount churn
+  bool restart = false;  // Python code may run (dict subclass / non-str sort): retry unborrowed
+  SepMode sep_mode = SEP_DEFAULT;
   PyObject *default_fn = nullptr; // borrowed
   std::string item_sep = ", ";
   std::string key_sep = ": ";
   bool has_indent = false;
   std::string indent;
   int level = 0;
-  std::vector<PyObject *> path; // containers being encoded
+  PyObject *path_stack[64]; // containers being encoded (stack fast path)
+  size_t path_len = 0;
+  std::vector<PyObject *> path_extra;
   // dump streams: once the output reaches flush_at bytes, it goes to
   // write (fp.write) between two items of a container. dumps never flushes.
   size_t flush_at = SIZE_MAX;
@@ -2667,6 +3278,18 @@ template <bool Stream> struct EncoderT {
   ~EncoderT() {
     for (PyObject *p : pieces) {
       Py_DECREF(p);
+    }
+  }
+
+  void finalize_sep_mode() {
+    if (has_indent) {
+      sep_mode = SEP_CUSTOM;
+    } else if (item_sep == ", " && key_sep == ": ") {
+      sep_mode = SEP_DEFAULT;
+    } else if (item_sep == "," && key_sep == ":") {
+      sep_mode = SEP_COMPACT;
+    } else {
+      sep_mode = SEP_CUSTOM;
     }
   }
 
@@ -2760,7 +3383,7 @@ template <bool Stream> struct EncoderT {
     }
   }
 
-  void newline_indent() {
+  FSJ_NOINLINE void newline_indent() {
     out.push_back('\n');
     for (int i = 0; i < level; i++) {
       out.append(indent);
@@ -2768,40 +3391,43 @@ template <bool Stream> struct EncoderT {
   }
 
   // What precedes each element of a container, and what closes it.
-  void begin_item(bool first) {
+  inline void begin_item(bool first) {
     if (!first) {
-      out.append(item_sep);
+      if (sep_mode == SEP_DEFAULT) {
+        char *p = out.reserve(2);
+        p[0] = ',';
+        p[1] = ' ';
+        out.len += 2;
+      } else if (sep_mode == SEP_COMPACT) {
+        out.push_back(',');
+      } else {
+        out.append(item_sep);
+      }
     }
-    if (has_indent) {
+    if (FSJ_UNLIKELY(has_indent)) {
       newline_indent();
     }
   }
 
-  void close(char bracket) {
+  inline void write_key_sep() {
+    if (sep_mode == SEP_DEFAULT) {
+      char *p = out.reserve(2);
+      p[0] = ':';
+      p[1] = ' ';
+      out.len += 2;
+    } else if (sep_mode == SEP_COMPACT) {
+      out.push_back(':');
+    } else {
+      out.append(key_sep);
+    }
+  }
+
+  inline void close(char bracket) {
     level--;
-    if (has_indent) {
+    if (FSJ_UNLIKELY(has_indent)) {
       newline_indent();
     }
     out.push_back(bracket);
-  }
-
-  inline bool ascii_needs_escape(uint8_t c) const {
-    return byte_needs_escape(c, ensure_ascii);
-  }
-
-  // Writes the code units s[0, len) with every non-ASCII character escaped
-  // (ensure_ascii). p must have room for 12 * len bytes.
-  template <typename T>
-  inline char *write_ascii_escaped(char *p, const T *s, size_t len) const {
-    for (size_t i = 0; i < len; i++) {
-      uint32_t c = s[i];
-      if (c < 0x80 && !ascii_needs_escape(uint8_t(c))) {
-        *p++ = char(c);
-      } else {
-        p = write_escaped(p, c);
-      }
-    }
-    return p;
   }
 
   // A long str that needs no escape, as a piece (out of line: it would
@@ -2822,35 +3448,19 @@ template <bool Stream> struct EncoderT {
     return ENCODE_OK;
   }
 
-  // The leaf encoders are out of line, which keeps the frames of the
-  // recursive encode small (json.dumps handles deep nesting, so must we).
-  FSJ_NOINLINE int encode_str(PyObject *s) {
+  FSJ_NOINLINE int encode_non_ascii_str(PyObject *s) {
     size_t len = size_t(PyUnicode_GET_LENGTH(s));
-    if (PyUnicode_IS_ASCII(s)) {
-      if (str_pieces && len >= ASCII_PIECE_MIN && PyUnicode_CheckExact(s)) {
-        int rc = encode_str_piece(s, PyUnicode_1BYTE_KIND, PyUnicode_DATA(s), len);
-        if (rc != NOT_A_PIECE) {
-          return rc;
-        }
-      }
-      char *p = out.reserve(6 * len + 34);
-      *p++ = '"';
-      p = escape_into_wide(p, static_cast<const char *>(PyUnicode_DATA(s)), len, ensure_ascii);
-      *p++ = '"';
-      out.len = size_t(p - out.buf);
-      return ENCODE_OK;
-    }
     int kind = PyUnicode_KIND(s);
     const void *data = PyUnicode_DATA(s);
     if (ensure_ascii) {
-      char *p = out.reserve(12 * len + 2);
+      char *p = out.reserve(12 * len + 18);
       *p++ = '"';
       if (kind == PyUnicode_1BYTE_KIND) {
-        p = write_ascii_escaped(p, static_cast<const uint8_t *>(data), len);
+        p = write_ascii_escaped_u8(p, static_cast<const uint8_t *>(data), len);
       } else if (kind == PyUnicode_2BYTE_KIND) {
-        p = write_ascii_escaped(p, static_cast<const uint16_t *>(data), len);
+        p = write_ascii_escaped_u16(p, static_cast<const uint16_t *>(data), len);
       } else {
-        p = write_ascii_escaped(p, static_cast<const uint32_t *>(data), len);
+        p = write_ascii_escaped_u32(p, static_cast<const uint32_t *>(data), len);
       }
       *p++ = '"';
       out.len = size_t(p - out.buf);
@@ -2862,38 +3472,75 @@ template <bool Stream> struct EncoderT {
         return rc;
       }
     }
-    // UTF-8 output: transcode with simdutf, then escape the few ASCII
-    // characters that need it. simdutf rejects lone surrogates, which json
-    // keeps in its str output: those strings go to json.dumps.
-    size_t utf8_max = (kind == PyUnicode_1BYTE_KIND ? 2 : kind == PyUnicode_2BYTE_KIND ? 3 : 4) * len;
-    char *p = out.reserve(utf8_max + 6 * utf8_max + 18);
-    char *tmp = p + 6 * utf8_max + 18; // transcode past the room for the escaped copy
-    size_t n;
-    if (kind == PyUnicode_1BYTE_KIND) {
-      n = simdutf::convert_latin1_to_utf8(static_cast<const char *>(data), len, tmp);
-    } else if (kind == PyUnicode_2BYTE_KIND) {
-      // A str may hold a high and a low surrogate as two code points; json
-      // keeps them apart, but simdutf would join them into one character.
-      const uint16_t *u = static_cast<const uint16_t *>(data);
-      bool surrogate = false;
-      for (size_t i = 0; i < len; i++) {
-        surrogate |= (u[i] & 0xF800) == 0xD800;
-      }
-      if (surrogate) {
-        return ENCODE_FALLBACK;
-      }
-      n = simdutf::convert_utf16_to_utf8(static_cast<const char16_t *>(data), len, tmp);
-    } else {
-      n = simdutf::convert_utf32_to_utf8(static_cast<const char32_t *>(data), len, tmp);
+    // UTF-8 output: transcode in place with simdutf, then escape only from
+    // the first byte that needs it (if any).
+    size_t max = utf8_max_length(s);
+    char *w = out.reserve(max + 2);
+    *w = '"';
+    Py_ssize_t r = str_to_utf8(s, w + 1);
+    if (r < 0) {
+      return ENCODE_FALLBACK; // lone surrogate: json keeps it in str output
     }
-    if (n == 0 && len != 0) {
-      return ENCODE_FALLBACK; // a lone surrogate cannot be UTF-8
+    size_t n = size_t(r);
+    size_t i = first_escape(w + 1, n);
+    if (i == n) {
+      w[n + 1] = '"';
+      out.len += n + 2;
+      return ENCODE_OK;
     }
-    *p++ = '"';
-    p = escape_into(p, tmp, n, ensure_ascii);
-    *p++ = '"';
-    out.len = size_t(p - out.buf);
+    size_t start = out.len + 1 + i;
+    size_t rest = n - i;
+    char *b = out.reserve(1 + i + 7 * rest + 34) - out.len;
+    char *src = b + start + 6 * rest + 32;
+    memmove(src, b + start, rest);
+    char *e = escape_into_wide(b + start, src, rest, false);
+    *e++ = '"';
+    out.len = size_t(e - out.buf);
     return ENCODE_OK;
+  }
+
+  // The leaf encoders are out of line, which keeps the frames of the
+  // recursive encode small (json.dumps handles deep nesting, so must we).
+  FSJ_NOINLINE int encode_str(PyObject *s) {
+    if (PyUnicode_IS_COMPACT_ASCII(s)) {
+      size_t len = size_t(PyUnicode_GET_LENGTH(s));
+      const char *p = static_cast<const char *>(PyUnicode_DATA(s));
+#if FSJ_LITTLE_ENDIAN
+      if (len < 8) {
+        uint64_t w = load_u64(p + len - 7) >> (8 * (7 - len));
+        if ((escape_bits(w, ensure_ascii) & ((uint64_t(1) << (8 * len)) - 1)) == 0) {
+          char *d = out.reserve(18);
+          d[0] = '"';
+          memcpy(d + 1, &w, 8);
+          d[len + 1] = '"';
+          out.len += len + 2;
+          return ENCODE_OK;
+        }
+      }
+#endif
+      if (str_pieces && len >= ASCII_PIECE_MIN && PyUnicode_CheckExact(s)) {
+        int rc = encode_str_piece(s, PyUnicode_1BYTE_KIND, p, len);
+        if (rc != NOT_A_PIECE) {
+          return rc;
+        }
+      }
+      char *w = out.reserve(6 * len + 34);
+      *w++ = '"';
+      w = escape_into_wide(w, p, len, ensure_ascii);
+      *w++ = '"';
+      out.len = size_t(w - out.buf);
+      return ENCODE_OK;
+    }
+    if (PyUnicode_IS_ASCII(s)) {
+      size_t len = size_t(PyUnicode_GET_LENGTH(s));
+      char *w = out.reserve(6 * len + 34);
+      *w++ = '"';
+      w = escape_into_wide(w, static_cast<const char *>(PyUnicode_DATA(s)), len, ensure_ascii);
+      *w++ = '"';
+      out.len = size_t(w - out.buf);
+      return ENCODE_OK;
+    }
+    return encode_non_ascii_str(s);
   }
 
   FSJ_NOINLINE int encode_int(PyObject *o) {
@@ -2932,16 +3579,40 @@ template <bool Stream> struct EncoderT {
     return ENCODE_OK;
   }
 
-  bool on_path(PyObject *o) const {
-    for (PyObject *p : path) {
-      if (p == o) {
+  inline bool on_path(PyObject *o) const {
+    size_t n = path_len < 64 ? path_len : 64;
+    for (size_t i = 0; i < n; i++) {
+      if (path_stack[i] == o) {
         return true;
+      }
+    }
+    if (FSJ_UNLIKELY(path_len > 64)) {
+      for (PyObject *p : path_extra) {
+        if (p == o) {
+          return true;
+        }
       }
     }
     return false;
   }
 
-  FSJ_NOINLINE int encode_key(PyObject *key) {
+  inline void path_push(PyObject *o) {
+    if (path_len < 64) {
+      path_stack[path_len++] = o;
+    } else {
+      path_extra.push_back(o);
+      path_len++;
+    }
+  }
+
+  inline void path_pop() {
+    path_len--;
+    if (FSJ_UNLIKELY(path_len >= 64)) {
+      path_extra.pop_back();
+    }
+  }
+
+  FSJ_NOINLINE int encode_key_other(PyObject *key) {
     if (PyUnicode_Check(key)) {
       return encode_str(key);
     }
@@ -2964,31 +3635,205 @@ template <bool Stream> struct EncoderT {
     return ENCODE_FALLBACK; // json raises TypeError (or skips the key)
   }
 
-  FSJ_NOINLINE int encode_item(PyObject *key, PyObject *value, bool first) {
+  FSJ_NOINLINE int encode_str_key_miss(PyObject *k, EncodedKey *e, bool first) {
     begin_item(first);
-    int rc = encode_key(key);
+    size_t start = out.len;
+    size_t prev_pieces = pieces.size();
+    int rc = encode_str(k);
     if (rc != ENCODE_OK) {
       return rc;
     }
-    out.append(key_sep);
+    if (e != nullptr && pieces.size() == prev_pieces) {
+      size_t n = out.len - start;
+      bool ascii_ok =
+          PyUnicode_IS_COMPACT_ASCII(k) &&
+          memchr(PyUnicode_DATA(k), 0x7F, size_t(PyUnicode_GET_LENGTH(k))) == nullptr;
+      if (e->key == k) {
+        // Already cached (e.g., with indent or non-ASCII under ensure_ascii).
+      } else if (e->seen != k) {
+        e->seen = k;
+      } else if (n <= ENCODED_KEY_MAX && (!ensure_ascii || ascii_ok)) {
+        out.reserve(ENCODED_KEY_MAX);
+        Py_INCREF(k);
+        Py_XDECREF(e->key);
+        e->key = k;
+        e->len = uint32_t(n);
+        e->ensure_ascii_ok = ascii_ok;
+        memcpy(e->text, out.buf + start, ENCODED_KEY_MAX);
+      }
+    }
+    write_key_sep();
+    return ENCODE_OK;
+  }
+
+  FSJ_ALWAYS_INLINE int encode_item(PyObject *key, PyObject *value, bool first) {
+    if (PyUnicode_CheckExact(key)) {
+      EncodedKey *e = keys == nullptr ? nullptr
+                                      : &keys[(reinterpret_cast<uintptr_t>(key) >> 4) &
+                                              (ENCODED_KEY_CACHE_SIZE - 1)];
+      if (e != nullptr && e->key == key && sep_mode != SEP_CUSTOM &&
+          (!ensure_ascii || e->ensure_ascii_ok)) {
+        char *d = out.reserve(ENCODED_KEY_MAX + 6);
+        if (!first) {
+          if (sep_mode == SEP_DEFAULT) {
+            d[0] = ',';
+            d[1] = ' ';
+            d += 2;
+          } else {
+            *d++ = ',';
+          }
+        }
+        memcpy(d, e->text, ENCODED_KEY_MAX);
+        d += e->len;
+        if (sep_mode == SEP_DEFAULT) {
+          d[0] = ':';
+          d[1] = ' ';
+          d += 2;
+        } else {
+          *d++ = ':';
+        }
+        out.len = size_t(d - out.buf);
+      } else {
+        int rc = encode_str_key_miss(key, e, first);
+        if (rc != ENCODE_OK) {
+          return rc;
+        }
+      }
+      return encode(value);
+    }
+    begin_item(first);
+    int rc = encode_key_other(key);
+    if (rc != ENCODE_OK) {
+      return rc;
+    }
+    write_key_sep();
     return encode(value);
   }
 
+  // Fast C++ sorting for exact dicts with exact str keys (avoids PyDict_Items
+  // + PyList_Sort tuple allocation). Falls back to Python sorting if any key
+  // is not an exact str (preserving exact TypeError on incomparable keys).
+  FSJ_NOINLINE int encode_dict_sorted_str(PyObject *o) {
+    struct SortItem {
+      PyObject *key;
+      PyObject *value;
+      const char *ascii; // non-null if compact ASCII
+      uint32_t len;
+    };
+    Py_ssize_t sz = PyDict_GET_SIZE(o);
+    SortItem stack[32];
+    std::vector<SortItem> heap;
+    SortItem *arr = stack;
+    if (sz > 32) {
+      heap.resize(size_t(sz));
+      arr = heap.data();
+    }
+    Py_ssize_t pos = 0, count = 0;
+    PyObject *k, *v;
+    bool all_str = true;
+    while (PyDict_Next(o, &pos, &k, &v)) {
+      if (!PyUnicode_CheckExact(k)) {
+        all_str = false;
+        break;
+      }
+      bool asc = PyUnicode_IS_COMPACT_ASCII(k);
+      arr[count++] = {k, v, asc ? static_cast<const char *>(PyUnicode_DATA(k)) : nullptr,
+                      asc ? uint32_t(PyUnicode_GET_LENGTH(k)) : 0};
+    }
+    if (!all_str) {
+      if (borrowed) {
+        restart = true;
+        return ENCODE_ERROR;
+      }
+      PyObject *items = PyDict_Items(o);
+      if (items == nullptr || PyList_Sort(items) < 0) {
+        Py_XDECREF(items);
+        return ENCODE_ERROR;
+      }
+      int rc = ENCODE_OK;
+      for (Py_ssize_t i = 0; rc == ENCODE_OK && i < PyList_GET_SIZE(items); i++) {
+        PyObject *pair = PyList_GET_ITEM(items, i);
+        rc = encode_item(PyTuple_GET_ITEM(pair, 0), PyTuple_GET_ITEM(pair, 1), i == 0);
+        if (rc == ENCODE_OK) {
+          rc = maybe_flush();
+        }
+      }
+      Py_DECREF(items);
+      return rc;
+    }
+    std::sort(arr, arr + count, [](const SortItem &a, const SortItem &b) {
+      if (a.ascii != nullptr && b.ascii != nullptr) {
+        size_t m = a.len < b.len ? a.len : b.len;
+        int cmp = memcmp(a.ascii, b.ascii, m);
+        return cmp != 0 ? cmp < 0 : a.len < b.len;
+      }
+      return PyUnicode_Compare(a.key, b.key) < 0;
+    });
+    int rc = ENCODE_OK;
+    if (borrowed) {
+      for (Py_ssize_t i = 0; rc == ENCODE_OK && i < count; i++) {
+        rc = encode_item(arr[i].key, arr[i].value, i == 0);
+      }
+    } else {
+      for (Py_ssize_t i = 0; i < count; i++) {
+        Py_INCREF(arr[i].key);
+        Py_INCREF(arr[i].value);
+      }
+      for (Py_ssize_t i = 0; rc == ENCODE_OK && i < count; i++) {
+        rc = encode_item(arr[i].key, arr[i].value, i == 0);
+        if (rc == ENCODE_OK) {
+          rc = maybe_flush();
+        }
+      }
+      for (Py_ssize_t i = 0; i < count; i++) {
+        Py_DECREF(arr[i].key);
+        Py_DECREF(arr[i].value);
+      }
+    }
+    return rc;
+  }
+
   FSJ_NOINLINE int encode_dict(PyObject *o) {
-    if (PyDict_GET_SIZE(o) == 0) {
-      out.append("{}");
+    if (PyDict_CheckExact(o) && PyDict_GET_SIZE(o) == 0) {
+      out.append("{}", 2);
       return ENCODE_OK;
+    }
+    if (keys == nullptr) {
+      register_thread_cleanup();
+      keys = g_thread_parser.encoded_keys = new (std::nothrow) EncodedKey[ENCODED_KEY_CACHE_SIZE];
     }
     out.push_back('{');
     level++;
     int rc = ENCODE_OK;
+#ifndef Py_GIL_DISABLED
+    if (borrowed && !PyDict_CheckExact(o)) {
+      restart = true;
+      return ENCODE_ERROR;
+    }
+    if (sort_keys && PyDict_CheckExact(o)) {
+      rc = encode_dict_sorted_str(o);
+      if (rc == ENCODE_OK) {
+        close('}');
+      }
+      return rc;
+    }
+    if (borrowed && PyDict_CheckExact(o)) {
+      Py_ssize_t pos = 0;
+      PyObject *key, *value;
+      bool first = true;
+      while (rc == ENCODE_OK && PyDict_Next(o, &pos, &key, &value)) {
+        rc = encode_item(key, value, first);
+        first = false;
+      }
+      if (rc == ENCODE_OK) {
+        close('}');
+      }
+      return rc;
+    }
+#endif
 #ifdef Py_GIL_DISABLED
     bool snapshot = true; // another thread may change the dict
 #else
-    // Python code (default, key comparisons) may change the dict. fp.write
-    // may too, but the dict is not copied for it: PyDict_Next checks its
-    // bounds and we hold the key and the value, and json's C encoder also
-    // iterates over the live dict while calling Python code.
     bool snapshot = sort_keys || default_fn != nullptr || !PyDict_CheckExact(o);
 #endif
     if (snapshot) {
@@ -3036,45 +3881,45 @@ template <bool Stream> struct EncoderT {
     bool is_list = PyList_Check(o);
     Py_ssize_t n = is_list ? PyList_GET_SIZE(o) : PyTuple_GET_SIZE(o);
     if (n == 0) {
-      out.append("[]");
+      out.append("[]", 2);
       return ENCODE_OK;
     }
     out.push_back('[');
     level++;
-    for (Py_ssize_t i = 0;; i++) {
-      PyObject *item = is_list ? list_item(o, i)
-                       : i < n ? Py_NewRef(PyTuple_GET_ITEM(o, i))
-                               : nullptr;
-      if (item == nullptr) {
-        break;
+    if (borrowed) {
+      PyObject **items = is_list ? reinterpret_cast<PyListObject *>(o)->ob_item
+                                 : reinterpret_cast<PyTupleObject *>(o)->ob_item;
+      for (Py_ssize_t i = 0; i < n; i++) {
+        begin_item(i == 0);
+        int rc = encode(items[i]);
+        if (rc != ENCODE_OK) {
+          return rc;
+        }
       }
-      begin_item(i == 0);
-      int rc = encode(item);
-      Py_DECREF(item);
-      if (rc == ENCODE_OK) {
-        rc = maybe_flush();
-      }
-      if (rc != ENCODE_OK) {
-        return rc;
+    } else {
+      for (Py_ssize_t i = 0;; i++) {
+        PyObject *item = is_list ? list_item(o, i)
+                         : i < n ? Py_NewRef(PyTuple_GET_ITEM(o, i))
+                                 : nullptr;
+        if (item == nullptr) {
+          break;
+        }
+        begin_item(i == 0);
+        int rc = encode(item);
+        Py_DECREF(item);
+        if (rc == ENCODE_OK) {
+          rc = maybe_flush();
+        }
+        if (rc != ENCODE_OK) {
+          return rc;
+        }
       }
     }
     close(']');
     return ENCODE_OK;
   }
 
-  int encode(PyObject *o) {
-    if (o == Py_None) {
-      out.append("null");
-      return ENCODE_OK;
-    }
-    if (o == Py_True) {
-      out.append("true");
-      return ENCODE_OK;
-    }
-    if (o == Py_False) {
-      out.append("false");
-      return ENCODE_OK;
-    }
+  FSJ_NOINLINE int encode_container_or_other(PyObject *o) {
     if (PyUnicode_Check(o)) {
       return encode_str(o);
     }
@@ -3084,7 +3929,8 @@ template <bool Stream> struct EncoderT {
     if (PyFloat_Check(o)) {
       return encode_float(PyFloat_AS_DOUBLE(o));
     }
-    bool container = PyList_Check(o) || PyTuple_Check(o) || PyDict_Check(o);
+    bool is_dict = PyDict_Check(o);
+    bool container = is_dict || PyList_Check(o) || PyTuple_Check(o);
     if (!container && default_fn == nullptr) {
       return ENCODE_FALLBACK; // json raises TypeError
     }
@@ -3094,9 +3940,9 @@ template <bool Stream> struct EncoderT {
     if (Py_EnterRecursiveCall(" while encoding a JSON object")) {
       return ENCODE_ERROR;
     }
-    path.push_back(o);
+    path_push(o);
     int rc;
-    if (PyDict_Check(o)) {
+    if (is_dict) {
       rc = encode_dict(o);
     } else if (container) {
       rc = encode_list(o);
@@ -3105,70 +3951,108 @@ template <bool Stream> struct EncoderT {
       rc = r == nullptr ? ENCODE_ERROR : encode(r);
       Py_XDECREF(r);
     }
-    path.pop_back();
+    path_pop();
     Py_LeaveRecursiveCall();
     return rc;
+  }
+
+  FSJ_ALWAYS_INLINE int encode(PyObject *o) {
+    PyTypeObject *t = Py_TYPE(o);
+    if (t == &PyUnicode_Type) {
+      return encode_str(o);
+    }
+    if (t == &PyLong_Type) {
+#if PY_VERSION_HEX >= 0x030C0000
+      if (PyUnstable_Long_IsCompact(reinterpret_cast<PyLongObject *>(o))) {
+        append_i64(out, PyUnstable_Long_CompactValue(reinterpret_cast<PyLongObject *>(o)));
+        return ENCODE_OK;
+      }
+#endif
+      return encode_int(o);
+    }
+    if (t == &PyFloat_Type) {
+      return encode_float(PyFloat_AS_DOUBLE(o));
+    }
+    if (o == Py_None) {
+      memcpy(out.reserve(4), "null", 4);
+      out.len += 4;
+      return ENCODE_OK;
+    }
+    if (o == Py_True || o == Py_False) {
+      memcpy(out.reserve(5), o == Py_True ? "true " : "false", 5);
+      out.len += o == Py_True ? 4 : 5;
+      return ENCODE_OK;
+    }
+    if (t == &PyDict_Type || t == &PyList_Type || t == &PyTuple_Type) {
+      if (FSJ_UNLIKELY(on_path(o))) {
+        return ENCODE_FALLBACK;
+      }
+      if (FSJ_UNLIKELY(Py_EnterRecursiveCall(" while encoding a JSON object"))) {
+        return ENCODE_ERROR;
+      }
+      path_push(o);
+      int rc = t == &PyDict_Type ? encode_dict(o) : encode_list(o);
+      path_pop();
+      Py_LeaveRecursiveCall();
+      return rc;
+    }
+    return encode_container_or_other(o);
   }
 };
 
 PyObject *json_dumps = nullptr;
 
-// Reads the json.dumps keywords. Returns false when the call should go to
-// json.dumps (unknown or unusual arguments); sets an error and returns false
-// with *error set on failure.
-template <class Encoder> bool configure(Encoder &e, PyObject *kwargs, bool *error) {
-  *error = false;
-  if (kwargs == nullptr) {
-    return true;
+// Applies one keyword argument (k, v) for json.dumps / json.dump.
+template <class Encoder>
+bool configure_kw(Encoder &e, PyObject *k, PyObject *v, PyObject *&indent, PyObject *&separators,
+                  bool *error) {
+  const char *name = PyUnicode_AsUTF8(k);
+  if (name == nullptr) {
+    *error = true;
+    return false;
   }
-  PyObject *separators = Py_None;
-  PyObject *indent = Py_None;
-  Py_ssize_t pos = 0;
-  PyObject *k, *v;
-  while (PyDict_Next(kwargs, &pos, &k, &v)) {
-    const char *name = PyUnicode_AsUTF8(k);
-    if (name == nullptr) {
+  int truth = -2;
+  if (strcmp(name, "ensure_ascii") == 0 || strcmp(name, "allow_nan") == 0 ||
+      strcmp(name, "sort_keys") == 0 || strcmp(name, "skipkeys") == 0 ||
+      strcmp(name, "check_circular") == 0) {
+    truth = PyObject_IsTrue(v);
+    if (truth < 0) {
       *error = true;
       return false;
     }
-    int truth = -2;
-    if (strcmp(name, "ensure_ascii") == 0 || strcmp(name, "allow_nan") == 0 ||
-        strcmp(name, "sort_keys") == 0 || strcmp(name, "skipkeys") == 0 ||
-        strcmp(name, "check_circular") == 0) {
-      truth = PyObject_IsTrue(v);
-      if (truth < 0) {
-        *error = true;
-        return false;
-      }
-    }
-    if (strcmp(name, "ensure_ascii") == 0) {
-      e.ensure_ascii = truth;
-    } else if (strcmp(name, "allow_nan") == 0) {
-      e.allow_nan = truth;
-    } else if (strcmp(name, "sort_keys") == 0) {
-      e.sort_keys = truth;
-    } else if (strcmp(name, "skipkeys") == 0) {
-      if (truth) {
-        return false;
-      }
-    } else if (strcmp(name, "check_circular") == 0) {
-      // Cycles go to json.dumps, which honors the flag.
-    } else if (strcmp(name, "default") == 0) {
-      if (v != Py_None) {
-        e.default_fn = v;
-      }
-    } else if (strcmp(name, "cls") == 0) {
-      if (v != Py_None) {
-        return false;
-      }
-    } else if (strcmp(name, "indent") == 0) {
-      indent = v;
-    } else if (strcmp(name, "separators") == 0) {
-      separators = v;
-    } else {
-      return false; // json.dumps passes other keywords to cls
-    }
   }
+  if (strcmp(name, "ensure_ascii") == 0) {
+    e.ensure_ascii = truth;
+  } else if (strcmp(name, "allow_nan") == 0) {
+    e.allow_nan = truth;
+  } else if (strcmp(name, "sort_keys") == 0) {
+    e.sort_keys = truth;
+  } else if (strcmp(name, "skipkeys") == 0) {
+    if (truth) {
+      return false;
+    }
+  } else if (strcmp(name, "check_circular") == 0) {
+    // Cycles go to json.dumps, which honors the flag.
+  } else if (strcmp(name, "default") == 0) {
+    if (v != Py_None) {
+      e.default_fn = v;
+    }
+  } else if (strcmp(name, "cls") == 0) {
+    if (v != Py_None) {
+      return false;
+    }
+  } else if (strcmp(name, "indent") == 0) {
+    indent = v;
+  } else if (strcmp(name, "separators") == 0) {
+    separators = v;
+  } else {
+    return false; // json.dumps passes other keywords to cls
+  }
+  return true;
+}
+
+template <class Encoder>
+bool configure_finish(Encoder &e, PyObject *indent, PyObject *separators) {
   if (indent != Py_None) {
     e.has_indent = true;
     e.item_sep = ",";
@@ -3221,19 +4105,73 @@ template <class Encoder> bool configure(Encoder &e, PyObject *kwargs, bool *erro
       }
     }
   }
+  e.finalize_sep_mode();
   return true;
 }
 
-PyObject *dumps(PyObject *, PyObject *args, PyObject *kwargs) {
+// Reads the json.dumps keywords from a dict (used by dump).
+template <class Encoder> bool configure(Encoder &e, PyObject *kwargs, bool *error) {
+  *error = false;
+  if (kwargs == nullptr) {
+    return true;
+  }
+  PyObject *separators = Py_None;
+  PyObject *indent = Py_None;
+  Py_ssize_t pos = 0;
+  PyObject *k, *v;
+  while (PyDict_Next(kwargs, &pos, &k, &v)) {
+    if (!configure_kw(e, k, v, indent, separators, error)) {
+      return false;
+    }
+  }
+  return configure_finish(e, indent, separators);
+}
+
+// Reads the json.dumps keywords from vectorcall kwnames (used by dumps).
+template <class Encoder>
+bool configure_fastcall(Encoder &e, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames,
+                        bool *error) {
+  *error = false;
+  if (kwnames == nullptr) {
+    return true;
+  }
+  PyObject *separators = Py_None;
+  PyObject *indent = Py_None;
+  Py_ssize_t nkw = PyTuple_GET_SIZE(kwnames);
+  for (Py_ssize_t i = 0; i < nkw; i++) {
+    if (!configure_kw(e, PyTuple_GET_ITEM(kwnames, i), args[nargs + i], indent, separators,
+                      error)) {
+      return false;
+    }
+  }
+  return configure_finish(e, indent, separators);
+}
+
+PyObject *dumps(PyObject *, PyObject *const *args, Py_ssize_t nargs, PyObject *kwnames) {
   EncoderT<false> e;
   bool error = false;
-  if (PyTuple_GET_SIZE(args) != 1 || !configure(e, kwargs, &error)) {
-    return error ? nullptr : PyObject_Call(json_dumps, args, kwargs);
+  if (nargs != 1 || (kwnames != nullptr && !configure_fastcall(e, args, nargs, kwnames, &error))) {
+    return error ? nullptr : PyObject_Vectorcall(json_dumps, args, size_t(nargs), kwnames);
   }
   e.str_pieces = true;
+#ifndef Py_GIL_DISABLED
+  e.borrowed = e.default_fn == nullptr;
+#endif
   int rc;
   try {
-    rc = e.encode(PyTuple_GET_ITEM(args, 0));
+    rc = e.encode(args[0]);
+    if (rc == ENCODE_ERROR && e.restart) {
+      e.borrowed = e.restart = false;
+      e.out.len = 0;
+      e.level = 0;
+      e.path_len = 0;
+      e.path_extra.clear();
+      for (PyObject *p : e.pieces) {
+        Py_DECREF(p);
+      }
+      e.pieces.clear();
+      rc = e.encode(args[0]);
+    }
   } catch (const std::bad_alloc &) {
     return PyErr_NoMemory();
   }
@@ -3241,7 +4179,7 @@ PyObject *dumps(PyObject *, PyObject *args, PyObject *kwargs) {
     return nullptr;
   }
   if (rc == ENCODE_FALLBACK) {
-    return PyObject_Call(json_dumps, args, kwargs);
+    return PyObject_Vectorcall(json_dumps, args, size_t(nargs), kwnames);
   }
   return e.result();
 }
@@ -3264,72 +4202,6 @@ enum : unsigned long {
 };
 constexpr int ORJSON_MAX_DEPTH = 254;
 PyObject *EnumType = nullptr; // enum.Enum
-
-// The most UTF-8 bytes the text of the str s (not ASCII) can take.
-inline size_t utf8_max_length(PyObject *s) {
-  int kind = PyUnicode_KIND(s);
-  return size_t(PyUnicode_GET_LENGTH(s)) *
-         (kind == PyUnicode_1BYTE_KIND ? 2 : kind == PyUnicode_2BYTE_KIND ? 3 : 4);
-}
-
-// Writes the text of the str s (not ASCII) to dst as UTF-8, with simdutf;
-// dst has room for utf8_max_length(s) bytes. Returns the length, or -1 when
-// s holds a surrogate (as PyUnicode_AsUTF8AndSize, which fails then; no
-// exception is set). Unlike PyUnicode_AsUTF8AndSize, it leaves no UTF-8 copy
-// on the str: a str built for one serialization would carry it for nothing.
-FSJ_NOINLINE Py_ssize_t str_to_utf8(PyObject *s, char *dst) {
-  size_t len = size_t(PyUnicode_GET_LENGTH(s));
-  const void *data = PyUnicode_DATA(s);
-  size_t n;
-  switch (PyUnicode_KIND(s)) {
-  case PyUnicode_1BYTE_KIND:
-    return Py_ssize_t(simdutf::convert_latin1_to_utf8(static_cast<const char *>(data), len, dst));
-  case PyUnicode_2BYTE_KIND: {
-    // simdutf would join a high and a low surrogate (two code points in a
-    // str) into one character: any surrogate is an error.
-    const uint16_t *u = static_cast<const uint16_t *>(data);
-    bool surrogate = false;
-    for (size_t i = 0; i < len; i++) {
-      surrogate |= (u[i] & 0xF800) == 0xD800;
-    }
-    if (surrogate) {
-      return -1;
-    }
-    n = simdutf::convert_utf16_to_utf8(static_cast<const char16_t *>(data), len, dst);
-    break;
-  }
-  default:
-    n = simdutf::convert_utf32_to_utf8(static_cast<const char32_t *>(data), len, dst);
-    break;
-  }
-  return n == 0 && len != 0 ? -1 : Py_ssize_t(n); // simdutf rejects surrogates in UTF-32
-}
-
-// The index of the first byte of s[0, n) that needs an escape (no DEL), or n.
-inline size_t first_escape(const char *s, size_t n) {
-  size_t i = 0;
-#if FSJ_SSE2 || FSJ_NEON
-  for (; i + 16 <= n; i += 16) {
-    auto mask = escape_mask16(s + i, false);
-    if (mask != 0) {
-#if FSJ_SSE2
-      return i + size_t(ctz64(mask));
-#else
-      return i + size_t(ctz64(mask)) / 4;
-#endif
-    }
-  }
-#else
-  // No SIMD: skip 8 bytes at a time; the byte loop below finds the exact one.
-  while (i + 8 <= n && !word_needs_escape(load_u64(s + i), false)) {
-    i += 8;
-  }
-#endif
-  while (i < n && !byte_needs_escape(uint8_t(s[i]), false)) {
-    i++;
-  }
-  return i;
-}
 
 struct OrjsonEncoder {
   OutBuf out{true};
@@ -3499,6 +4371,9 @@ struct OrjsonEncoder {
       Py_XDECREF(e->key);
       e->key = k;
       e->len = uint32_t(n);
+      e->ensure_ascii_ok =
+          PyUnicode_IS_COMPACT_ASCII(k) &&
+          memchr(PyUnicode_DATA(k), 0x7F, size_t(PyUnicode_GET_LENGTH(k))) == nullptr;
       memcpy(e->text, out.buf + start, ENCODED_KEY_MAX);
     }
     key_separator();
@@ -3673,14 +4548,27 @@ struct OrjsonEncoder {
 
   // With OPT_NON_STR_KEYS or OPT_SORT_KEYS: the text of every key first (so
   // its errors come before those of the values, as with orjson), sorted by
-  // UTF-8 with OPT_SORT_KEYS.
+  // UTF-8 with OPT_SORT_KEYS. Compact ASCII keys are referenced in place
+  // without copying; non-ASCII and non-str keys share one contiguous arena.
   FSJ_NOINLINE int encode_dict_collected(PyObject *o, PyObject *items) {
     struct Entry {
-      std::string key;
+      const char *ptr; // non-null for compact ASCII str keys (zero-copy)
+      size_t off;      // offset in arena when ptr == nullptr
+      size_t len;
+      PyObject *key;   // borrowed exact str (or nullptr if non-str)
       PyObject *value;
     };
-    std::vector<Entry> entries;
-    entries.reserve(size_t(PyDict_GET_SIZE(o)));
+    size_t sz = size_t(items != nullptr ? PyList_GET_SIZE(items) : PyDict_GET_SIZE(o));
+    Entry stack[32];
+    std::vector<Entry> heap;
+    Entry *entries = stack;
+    if (sz > 32) {
+      heap.resize(sz);
+      entries = heap.data();
+    }
+    std::vector<char> arena;
+    std::string tmp;
+    size_t count = 0;
     Py_ssize_t pos = 0, i = 0;
     PyObject *key, *value;
     for (;;) {
@@ -3694,28 +4582,98 @@ struct OrjsonEncoder {
       } else if (!PyDict_Next(o, &pos, &key, &value)) {
         break;
       }
-      entries.push_back({std::string(), value});
-      int rc = PyUnicode_CheckExact(key)              ? utf8_of(key, entries.back().key)
-               : (opts & OPT_NON_STR_KEYS) != 0 ? non_str_key(key, entries.back().key)
-                                                 : fail("Dict key must be str");
-      if (rc < 0) {
-        return -1;
+      if (PyUnicode_CheckExact(key)) {
+        if (PyUnicode_IS_COMPACT_ASCII(key)) {
+          entries[count++] = {static_cast<const char *>(PyUnicode_DATA(key)), 0,
+                              size_t(PyUnicode_GET_LENGTH(key)), key, value};
+          continue;
+        }
+        size_t off = arena.size();
+        size_t max = utf8_max_length(key);
+        arena.resize(off + max);
+        Py_ssize_t n = str_to_utf8(key, arena.data() + off);
+        if (n < 0) {
+          PyErr_SetString(PyExc_TypeError, "str is not valid UTF-8: surrogates not allowed");
+          return -1;
+        }
+        arena.resize(off + size_t(n));
+        entries[count++] = {nullptr, off, size_t(n), key, value};
+      } else if ((opts & OPT_NON_STR_KEYS) != 0) {
+        tmp.clear();
+        if (non_str_key(key, tmp) < 0) {
+          return -1;
+        }
+        size_t off = arena.size();
+        arena.insert(arena.end(), tmp.data(), tmp.data() + tmp.size());
+        entries[count++] = {nullptr, off, tmp.size(), nullptr, value};
+      } else {
+        return fail("Dict key must be str");
       }
     }
+    const char *arena_base = arena.data();
     if (opts & OPT_SORT_KEYS) {
-      std::stable_sort(entries.begin(), entries.end(),
-                       [](const Entry &a, const Entry &b) { return a.key < b.key; });
+      auto cmp_entry = [arena_base](const Entry &a, const Entry &b) {
+        const char *da = a.ptr != nullptr ? a.ptr : arena_base + a.off;
+        const char *db = b.ptr != nullptr ? b.ptr : arena_base + b.off;
+        size_t m = a.len < b.len ? a.len : b.len;
+        int cmp = memcmp(da, db, m);
+        return cmp != 0 ? cmp < 0 : a.len < b.len;
+      };
+      if (opts & OPT_NON_STR_KEYS) {
+        // Different non-str keys can format to the same text (e.g. 1 and "1").
+        std::stable_sort(entries, entries + count, cmp_entry);
+      } else {
+        // Exact str keys in a dict are unique: std::sort avoids temporary heap allocation.
+        std::sort(entries, entries + count, cmp_entry);
+      }
     }
-    for (size_t j = 0; j < entries.size(); j++) {
+    for (size_t j = 0; j < count; j++) {
+      const Entry &ent = entries[j];
+      if (ent.key != nullptr && keys != nullptr && !(opts & OPT_INDENT_2)) {
+        EncodedKey *e =
+            &keys[(reinterpret_cast<uintptr_t>(ent.key) >> 4) & (ENCODED_KEY_CACHE_SIZE - 1)];
+        if (e->key == ent.key) {
+          char *d = out.reserve(ENCODED_KEY_MAX + 2);
+          *d = ',';
+          d += j != 0;
+          memcpy(d, e->text, ENCODED_KEY_MAX);
+          d[e->len] = ':';
+          out.len = size_t(d + e->len + 1 - out.buf);
+          if (encode(ent.value) < 0) {
+            return -1;
+          }
+          continue;
+        }
+      }
       separate(j == 0);
-      const std::string &k = entries[j].key;
-      char *w = out.reserve(6 * k.size() + 34);
+      const char *kd = ent.ptr != nullptr ? ent.ptr : arena_base + ent.off;
+      size_t start = out.len;
+      char *w = out.reserve(6 * ent.len + 34);
       *w++ = '"';
-      w = escape_into_wide(w, k.data(), k.size(), false);
+      w = escape_into_wide(w, kd, ent.len, false);
       *w++ = '"';
       out.len = size_t(w - out.buf);
+      if (ent.key != nullptr && keys != nullptr) {
+        EncodedKey *e =
+            &keys[(reinterpret_cast<uintptr_t>(ent.key) >> 4) & (ENCODED_KEY_CACHE_SIZE - 1)];
+        size_t n = out.len - start;
+        if (e->key != ent.key) {
+          if (e->seen != ent.key) {
+            e->seen = ent.key;
+          } else if (n <= ENCODED_KEY_MAX) {
+            out.reserve(ENCODED_KEY_MAX);
+            Py_INCREF(ent.key);
+            Py_XDECREF(e->key);
+            e->key = ent.key;
+            e->len = uint32_t(n);
+            e->ensure_ascii_ok =
+                ent.ptr != nullptr && memchr(ent.ptr, 0x7F, ent.len) == nullptr;
+            memcpy(e->text, out.buf + start, ENCODED_KEY_MAX);
+          }
+        }
+      }
       key_separator();
-      if (encode(entries[j].value) < 0) {
+      if (encode(ent.value) < 0) {
         return -1;
       }
     }
@@ -4534,7 +5492,8 @@ void od_free(StreamObject *s) {
 }
 
 struct OdWalk {
-  PyObject **out;     // a new reference per field found
+  PyObject **out;        // a new reference per field found
+  KeyCacheEntry *values; // this thread's string value cache
   bool py_error = false;
 };
 
@@ -4572,7 +5531,7 @@ PyObject *od_value(sjod::value v, OdWalk &w) {
     if (v.get_string().get(str)) {
       return nullptr;
     }
-    r = make_value_str(g_thread_parser.value_cache, str.data(), str.size());
+    r = make_value_str(w.values, str.data(), str.size());
     break;
   }
   case sjod::json_type::number: {
@@ -4686,19 +5645,17 @@ template <typename V> bool od_walk(V &&v, const FieldNode &node, OdWalk &w, bool
     return od_check_scalar(v, t);
   }
   size_t n = node.kids.size();
-  bool small[64];
-  std::vector<bool> big;
-  if (n > 64) {
-    big.assign(n, false);
-  } else {
-    std::fill(small, small + n, false);
+  uint64_t taken_mask = 0;
+  std::vector<uint8_t> big;
+  if (FSJ_UNLIKELY(n > 64)) {
+    big.assign(n, 0);
   }
-  auto taken = [&](size_t k) { return n > 64 ? bool(big[k]) : small[k]; };
+  auto taken = [&](size_t k) { return n <= 64 ? ((taken_mask >> k) & 1) != 0 : big[k] != 0; };
   auto take = [&](size_t k) {
-    if (n > 64) {
-      big[k] = true;
+    if (n <= 64) {
+      taken_mask |= (uint64_t(1) << k);
     } else {
-      small[k] = true;
+      big[k] = 1;
     }
   };
   if (t == sjod::json_type::object) {
@@ -4713,17 +5670,33 @@ template <typename V> bool od_walk(V &&v, const FieldNode &node, OdWalk &w, bool
         return false;
       }
       std::string_view key = f.escaped_key();
-      if (key.find('\\') != std::string_view::npos && f.unescaped_key().get(key)) {
-        return false;
-      }
-      for (size_t k = 0; k < n; k++) {
-        if (!taken(k) && node.kids[k].key == key) {
-          take(k);
-          if (!od_step(f.value(), node.kids[k], w)) {
-            return false;
+      bool matched = false;
+      if (!node.any_kid_has_backslash) {
+        for (size_t k = 0; k < n; k++) {
+          if (!taken(k) && node.kids[k].key == key) {
+            take(k);
+            if (!od_step(f.value(), node.kids[k], w)) {
+              return false;
+            }
+            left--;
+            matched = true;
+            break;
           }
-          left--;
-          break;
+        }
+      }
+      if (!matched && (node.any_kid_has_backslash || key.find('\\') != std::string_view::npos)) {
+        if (key.find('\\') != std::string_view::npos && f.unescaped_key().get(key)) {
+          return false;
+        }
+        for (size_t k = 0; k < n; k++) {
+          if (!taken(k) && node.kids[k].key == key) {
+            take(k);
+            if (!od_step(f.value(), node.kids[k], w)) {
+              return false;
+            }
+            left--;
+            break;
+          }
         }
       }
       if (left == 0 && !root) {
@@ -4815,16 +5788,10 @@ OdStep od_next(StreamObject *s, PyObject **out) {
   const Fields &f = *s->fields;
   size_t n = f.paths.size();
   std::fill(out, out + n, nullptr);
-  OdWalk w{out};
-#ifndef Py_GIL_DISABLED
-  int gc_was_enabled = PyGC_Disable();
-#endif
+  OdWalk w{out, g_thread_parser.value_cache};
+  // Scalars created by od_walk are not GC-tracked; nested containers go through
+  // od_build_text which already pauses GC.
   bool ok = od_walk(doc, f.root, w, true);
-#ifndef Py_GIL_DISABLED
-  if (gc_was_enabled) {
-    PyGC_Enable();
-  }
-#endif
   if (!ok) {
     for (size_t k = 0; k < n; k++) {
       Py_CLEAR(out[k]);
@@ -7358,8 +8325,14 @@ PyObject *minify(PyObject *, PyObject *arg) {
     return nullptr;
   }
   Py_XDECREF(copy);
-  if (dst_len != size_t(len) && _PyBytes_Resize(&out, Py_ssize_t(dst_len)) < 0) {
-    return nullptr;
+  if (dst_len != size_t(len)) {
+    if (dst_len >= size_t(len) / 2) {
+      // At least half full: keep the allocation, as OutBuf and BytesAllocator do.
+      Py_SET_SIZE(out, Py_ssize_t(dst_len));
+      PyBytes_AS_STRING(out)[dst_len] = '\0';
+    } else if (_PyBytes_Resize(&out, Py_ssize_t(dst_len)) < 0) {
+      return nullptr;
+    }
   }
   return out;
 }
@@ -7401,7 +8374,7 @@ PyMethodDef methods[] = {
      "Remove insignificant whitespace from JSON and return bytes. "
      "Does not parse or validate the document. An unterminated string raises JSONDecodeError."},
     {"dumps", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(dumps)),
-     METH_VARARGS | METH_KEYWORDS,
+     METH_FASTCALL | METH_KEYWORDS,
      "Serialize obj to a JSON str. Same arguments and output as json.dumps."},
     {"dumpb", reinterpret_cast<PyCFunction>(reinterpret_cast<void (*)(void)>(dumpb)),
      METH_FASTCALL | METH_KEYWORDS,

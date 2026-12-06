@@ -747,3 +747,70 @@ def test_dumps_nested_reuses_buffer():
         assert r == json.dumps(["y" * 200000, d(0), d(0)])
     fastsimdjson.release()
     assert fastsimdjson.dumps([1]) == "[1]"
+
+
+def test_dumps_wide_strings_ensure_ascii():
+    # Exercises SIMD 16-lane scans + tails for UCS-1 (Latin-1), UCS-2, and UCS-4
+    # strings under both ensure_ascii=True and ensure_ascii=False.
+    cases = [
+        "a" * 100 + "\u00e9" + "b" * 70 + '"\\\n\x00\x1f\x7f' + "c" * 33,
+        "\u00e9" * 64 + "ascii" * 20 + "\u00ff",
+        "x" * 90 + "\u4e2d\u6587" + "y" * 65 + '"\t\r\x7f' + "\u2028\u2029",
+        "\u2603" * 50,
+        "z" * 80 + "\U0001f600" + "w" * 70 + "\\\"\x08\x0c\x7f" + "\U00010000",
+        "\U0001f600\U0001f680" * 30,
+        "prefix" * 15 + "\ud800" + "suffix" * 15,
+        "\ud800\udfff",
+    ]
+    for s in cases:
+        for ea in (True, False):
+            assert fastsimdjson.dumps(s, ensure_ascii=ea) == json.dumps(s, ensure_ascii=ea)
+            assert fastsimdjson.dumps([s, {s: s}], ensure_ascii=ea) == json.dumps(
+                [s, {s: s}], ensure_ascii=ea
+            )
+
+
+def test_dumps_sort_keys_and_shared_key_cache():
+    # Dicts larger than the 32-entry stack buffer, mixed ASCII/non-ASCII keys,
+    # non-str key errors, and borrowed-mode restart on custom dict subclasses.
+    big = {f"k{i:03d}": i for i in reversed(range(80))}
+    big["\u00e9"] = 80
+    big["a\x7fb"] = 81
+    big["a\"b\\c"] = 82
+    for ea in (True, False):
+        assert fastsimdjson.dumps(big, sort_keys=True, ensure_ascii=ea) == json.dumps(
+            big, sort_keys=True, ensure_ascii=ea
+        )
+    assert fastsimdjson.dumpb(big, option=fastsimdjson.OPT_SORT_KEYS) == json.dumps(
+        big, sort_keys=True, ensure_ascii=False, separators=(",", ":")
+    ).encode()
+
+    # Shared EncodedKey cache between dumpb, dumps(ensure_ascii=False), and
+    # dumps(ensure_ascii=True): DEL (0x7f) and non-ASCII keys must be escaped
+    # when ensure_ascii=True even if cached first by dumpb or ensure_ascii=False.
+    del_key = "del\x7fkey"
+    uni_key = "uni\u00e9key"
+    for _ in range(4):
+        assert fastsimdjson.dumpb({del_key: 1, uni_key: 2}) == b'{"del\x7fkey":1,"uni\xc3\xa9key":2}'
+        assert fastsimdjson.dumps({del_key: 1, uni_key: 2}, ensure_ascii=False) == json.dumps(
+            {del_key: 1, uni_key: 2}, ensure_ascii=False
+        )
+        assert fastsimdjson.dumps({del_key: 1, uni_key: 2}, ensure_ascii=True) == json.dumps(
+            {del_key: 1, uni_key: 2}, ensure_ascii=True
+        )
+
+    # Custom dict subclass nested inside an exact list/dict triggers borrowed
+    # mode restart cleanly.
+    nested = [{"sub": ItemsDict(a=1), "after": [1, 2, 3]}]
+    assert fastsimdjson.dumps(nested) == json.dumps(nested)
+    assert fastsimdjson.dumps(nested, sort_keys=True) == json.dumps(nested, sort_keys=True)
+
+    # Non-str keys with sort_keys=True raise TypeError (even with skipkeys=True,
+    # matching json.dumps which sorts items() before skipping non-str keys).
+    with pytest.raises(TypeError):
+        fastsimdjson.dumps({"a": 1, 2: 3}, sort_keys=True)
+    with pytest.raises(TypeError):
+        fastsimdjson.dumps({"b": 1, 2: 3, "a": 4}, sort_keys=True, skipkeys=True)
+    assert fastsimdjson.dumps({(1,): 1, (0,): 2}, sort_keys=True, skipkeys=True) == json.dumps(
+        {(1,): 1, (0,): 2}, sort_keys=True, skipkeys=True
+    )
