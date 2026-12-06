@@ -6074,6 +6074,20 @@ PyObject *map_many(PyObject *, PyObject *args, PyObject *kwargs) {
     PyErr_SetString(PyExc_TypeError, "map_many() fn must be callable");
     return nullptr;
   }
+#if defined(Py_GIL_DISABLED) && PY_VERSION_HEX >= 0x030E0000
+  // Each call of a Python function takes a reference to it. Without the
+  // GIL, a function made by this thread (a lambda or a function defined in
+  // another function, a bound method) has a reference count that the other
+  // threads change atomically, on one cache line: on 32 threads, a query
+  // ran at 1 GB/s instead of 24. Functions defined at the top of a module
+  // already use deferred reference counting, which does not count these
+  // references; we ask for it for fn too. It is then freed by the garbage
+  // collector, not as soon as its last reference goes. (No effect on an
+  // object of another thread, or one the collector does not track.)
+  if (kwargs != nullptr && PyDict_GetItemString(kwargs, "threads") != nullptr) {
+    PyUnstable_Object_EnableDeferredRefcount(fn);
+  }
+#endif
   bool lazy = false, drop_none = false;
   PyObject *rest = kwargs ? PyDict_Copy(kwargs) : nullptr;
   if (kwargs != nullptr && rest == nullptr) {

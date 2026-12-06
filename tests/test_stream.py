@@ -1,4 +1,6 @@
+import gc
 import glob
+import gc
 import json
 import os
 import pathlib
@@ -831,3 +833,21 @@ def test_writable_buffers_are_copied():
         assert next(it) == objs[0]
         data[:] = data.replace(b'"x"', b'"y"')   # same length
         assert list(it) == objs[1:]
+
+
+def test_map_many_fn_is_freed():
+    # With threads (free-threaded Python 3.14+), fn gets deferred reference
+    # counting, so that the threads do not all change its count: the
+    # collector then frees it.
+    import weakref
+
+    def make():
+        return lambda d: d["a"]
+
+    fn = make()
+    ref = weakref.ref(fn)
+    data = b'{"a": 1}\n' * 100000
+    assert fastsimdjson.map_many(fn, data, threads=4) == [1] * 100000
+    del fn
+    gc.collect()
+    assert ref() is None
