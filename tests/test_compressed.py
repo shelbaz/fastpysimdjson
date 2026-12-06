@@ -355,7 +355,8 @@ def frames_of(data, size, with_size=True):
 
 
 needs_frames = pytest.mark.skipif(
-    zstd is None and shutil.which("zstd") is None, reason="compression.zstd or the zstd command"
+    zstd is None and (sys.platform == "emscripten" or shutil.which("zstd") is None),
+    reason="compression.zstd or the zstd command (Pyodide cannot run commands)",
 )
 FREE_THREADED = not getattr(sys, "_is_gil_enabled", lambda: True)()
 
