@@ -814,3 +814,38 @@ def test_dumps_sort_keys_and_shared_key_cache():
     assert fastsimdjson.dumps({(1,): 1, (0,): 2}, sort_keys=True, skipkeys=True) == json.dumps(
         {(1,): 1, (0,): 2}, sort_keys=True, skipkeys=True
     )
+
+
+def test_dumps_skipkeys_and_indent():
+    cases = [
+        {(1,): 2},
+        {(1,): 2, "a": 1},
+        {"a": 1, (1,): 2, "b": [1, {(2,): 3, "c": 4}]},
+        {(1,): float("nan"), "ok": 1},
+        {MyStr("s"): 1, (1,): 2, 3: 4, True: 5, None: 6, 1.5: 7},
+        ItemsDict(a=1),
+    ]
+    for obj in cases:
+        for indent in (None, 0, 2, "\t"):
+            for ea in (True, False):
+                assert fastsimdjson.dumps(
+                    obj, skipkeys=True, indent=indent, ensure_ascii=ea
+                ) == json.dumps(obj, skipkeys=True, indent=indent, ensure_ascii=ea)
+    # skipkeys skips invalid key's value before allow_nan check, but still checks
+    # float NaN keys.
+    assert fastsimdjson.dumps({(1,): float("nan")}, skipkeys=True, allow_nan=False) == "{}"
+    with pytest.raises(ValueError):
+        fastsimdjson.dumps({float("nan"): 1}, skipkeys=True, allow_nan=False)
+    # Deep indentation past the 32-level pre-built indent_buf fast path.
+    deep = {"k": "v"}
+    for _ in range(40):
+        deep = {"n": deep}
+    assert fastsimdjson.dumps(deep, indent=2) == json.dumps(deep, indent=2)
+    # Shared EncodedKey cache hits under indent=2 with DEL and Unicode keys.
+    del_k = "a\x7fb"
+    uni_k = "a\u00e9b"
+    objs = [{del_k: i, uni_k: i + 1, "plain": i + 2} for i in range(6)]
+    for ea in (True, False):
+        assert fastsimdjson.dumps(objs, indent=2, ensure_ascii=ea) == json.dumps(
+            objs, indent=2, ensure_ascii=ea
+        )

@@ -324,3 +324,50 @@ def test_indexed_views_concurrent():
     for th in threads:
         th.join()
     assert not errors
+
+
+@pytest.mark.requires_threads
+def test_doc_index_cache_nested_and_at_pointer():
+    # Document-level lazy index cache speeds up repeated lookups even through
+    # fresh ProxyObjects (doc["events"][k]) and at_pointer("/events/k").
+    pairs = [f'"ev_{i:05d}": {i}' for i in range(120)]
+    pairs.insert(80, '"ev_00005": 999999')  # duplicate: first wins
+    pairs.append('"a/b~c": "esc"')
+    raw = (
+        '{"events": {' + ", ".join(pairs) + '}, '
+        '"items": ' + json.dumps(list(range(150))) + "}"
+    ).encode()
+    doc = fastsimdjson.parse(raw)
+    for i in range(120):
+        k = f"ev_{i:05d}"
+        assert doc["events"][k] == i
+        assert doc.at_pointer(f"/events/{k}") == i
+    assert doc.at_pointer("/events/a~1b~0c") == "esc"
+    with pytest.raises(KeyError):
+        doc.at_pointer("/events/missing")
+    for idx in (149, 100, 50, 0, 120, 33):
+        assert doc["items"][idx] == idx
+        assert doc.at_pointer(f"/items/{idx}") == idx
+    with pytest.raises(IndexError):
+        doc.at_pointer("/items/150")
+
+    errors = []
+
+    def work(tid):
+        try:
+            for r in range(60):
+                i = (tid * 13 + r) % 120
+                j = (tid * 19 + r) % 150
+                assert doc["events"][f"ev_{i:05d}"] == i
+                assert doc.at_pointer(f"/events/ev_{i:05d}") == i
+                assert doc["items"][j] == j
+                assert doc.at_pointer(f"/items/{j}") == j
+        except Exception as e:  # pragma: no cover
+            errors.append(e)
+
+    threads = [threading.Thread(target=work, args=(t,)) for t in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join()
+    assert not errors

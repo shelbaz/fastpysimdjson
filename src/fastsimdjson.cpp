@@ -317,7 +317,11 @@ inline uint32_t hash_bytes32(const char *s, size_t len) {
   for (; i < len; i++) {
     h = (h ^ uint8_t(s[i])) * 0x94D049BB133111EBULL;
   }
-  h ^= h >> 32;
+  h ^= h >> 30;
+  h *= 0xBF58476D1CE4E5B9ULL;
+  h ^= h >> 27;
+  h *= 0x94D049BB133111EBULL;
+  h ^= h >> 31;
   return uint32_t(h);
 }
 
@@ -1155,14 +1159,18 @@ PyTypeObject *ObjectType = nullptr;
 PyTypeObject *ArrayType = nullptr;
 PyTypeObject *IterType = nullptr;
 
+struct ObjectIndex;
+struct ArrayIndex;
+struct DocIndexCache;
+
 struct DocumentObject {
   PyObject_HEAD
   document *doc;
+  // Lazily allocated cache of ObjectIndex / ArrayIndex shared across all
+  // ProxyObjects and at_pointer calls on this document.
+  std::atomic<DocIndexCache *> indices;
   bool copied; // made by copy_document, freed by free_copy
 };
-
-struct ObjectIndex;
-struct ArrayIndex;
 
 // fastsimdjson.Object and fastsimdjson.Array.
 struct ProxyObject {
@@ -1173,8 +1181,8 @@ struct ProxyObject {
   // subscripting (0: none), so that a loop over a[i] is linear.
   // Object: count of lookups so far (triggers lazy hash index once repeated).
   std::atomic<uint64_t> cursor;
-  // Lazily built lookup index (ObjectIndex* for Object, ArrayIndex* for Array),
-  // published lock-free via compare_exchange_strong and freed in proxy_dealloc.
+  // Cached non-owning pointer to the ObjectIndex or ArrayIndex owned by
+  // owner->indices for this view's `start`.
   std::atomic<void *> index;
 };
 
@@ -1254,11 +1262,6 @@ size_t find_key_in(const uint64_t *tape, const uint8_t *strings, size_t start,
     }
   }
   return 0;
-}
-
-size_t find_key(DocumentObject *owner, size_t start, const char *key,
-                size_t len) {
-  return find_key_in(tape_of(owner), owner->doc->string_buf.get(), start, key, len);
 }
 
 // Tape index of element k of an array, starting from element j at tape
@@ -1390,6 +1393,200 @@ FSJ_NOINLINE ArrayIndex *build_array_index(const uint64_t *tape, size_t start, s
   return idx.release();
 }
 
+// Per-document lock-free cache mapping tape offsets to lazily built
+// ObjectIndex / ArrayIndex instances, shared across ProxyObjects and
+// at_pointer() calls on the same DocumentObject.
+struct DocIndexCache {
+  struct Slot {
+    uint32_t start = 0; // tape index of '{' or '['; 0 means empty (root starts at 1)
+    void *index = nullptr;
+  };
+  struct Table {
+    std::unique_ptr<Slot[]> slots;
+    size_t mask = 0;
+    size_t used = 0;
+  };
+  std::atomic<Table *> current{nullptr};
+  std::atomic<uint64_t> seen[16];
+  std::mutex mu;
+  std::vector<std::unique_ptr<Table>> retired;
+  std::vector<std::pair<bool, void *>> owned; // (is_obj, ptr)
+
+  DocIndexCache() {
+    for (auto &s : seen) {
+      s.store(0, std::memory_order_relaxed);
+    }
+  }
+  ~DocIndexCache() {
+    delete current.load(std::memory_order_relaxed);
+    for (auto &p : owned) {
+      if (p.first) {
+        delete static_cast<ObjectIndex *>(p.second);
+      } else {
+        delete static_cast<ArrayIndex *>(p.second);
+      }
+    }
+  }
+
+  static inline uint32_t mix(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7FEB352Du;
+    x ^= x >> 15;
+    return x;
+  }
+
+  inline void *find(uint32_t start) const {
+    Table *t = current.load(std::memory_order_acquire);
+    if (t == nullptr) {
+      return nullptr;
+    }
+    const Slot *slots = t->slots.get();
+    size_t mask = t->mask;
+    for (size_t pos = mix(start) & mask;; pos = (pos + 1) & mask) {
+      uint32_t s = slots[pos].start;
+      if (s == 0) {
+        return nullptr;
+      }
+      if (s == start) {
+        return slots[pos].index;
+      }
+    }
+  }
+
+  inline uint32_t bump(uint32_t start) {
+    auto &slot = seen[mix(start) & 15];
+    uint64_t v = slot.load(std::memory_order_relaxed);
+    if (uint32_t(v >> 32) == start) {
+      uint32_t hits = uint32_t(v);
+      slot.store((uint64_t(start) << 32) | (hits + 1), std::memory_order_relaxed);
+      return hits;
+    }
+    slot.store((uint64_t(start) << 32) | 1u, std::memory_order_relaxed);
+    return 0;
+  }
+
+  FSJ_NOINLINE void *get_or_build(const uint64_t *tape, const uint8_t *strings, uint32_t start,
+                                  size_t count, bool is_obj) {
+    if (void *existing = find(start)) {
+      return existing;
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    if (void *existing = find(start)) {
+      return existing;
+    }
+    void *built = is_obj ? static_cast<void *>(build_object_index(tape, strings, start, count))
+                         : static_cast<void *>(build_array_index(tape, start, count));
+    if (built == nullptr) {
+      return nullptr;
+    }
+    auto destroy_built = [&]() {
+      if (is_obj) {
+        delete static_cast<ObjectIndex *>(built);
+      } else {
+        delete static_cast<ArrayIndex *>(built);
+      }
+    };
+    Table *old = current.load(std::memory_order_relaxed);
+    size_t cap = old == nullptr ? 16 : ((old->used + 1) * 2 > old->mask + 1 ? (old->mask + 1) * 2
+                                                                             : old->mask + 1);
+    std::unique_ptr<Table> nt(new (std::nothrow) Table());
+    if (!nt) {
+      destroy_built();
+      return nullptr;
+    }
+    nt->slots.reset(new (std::nothrow) Slot[cap]{});
+    if (!nt->slots) {
+      destroy_built();
+      return nullptr;
+    }
+    nt->mask = cap - 1;
+    nt->used = old ? old->used : 0;
+    if (old != nullptr) {
+      for (size_t i = 0; i <= old->mask; i++) {
+        if (old->slots[i].start != 0) {
+          for (size_t pos = mix(old->slots[i].start) & nt->mask;; pos = (pos + 1) & nt->mask) {
+            if (nt->slots[pos].start == 0) {
+              nt->slots[pos] = old->slots[i];
+              break;
+            }
+          }
+        }
+      }
+    }
+    for (size_t pos = mix(start) & nt->mask;; pos = (pos + 1) & nt->mask) {
+      if (nt->slots[pos].start == 0) {
+        nt->slots[pos] = Slot{start, built};
+        nt->used++;
+        break;
+      }
+    }
+    try {
+      owned.reserve(owned.size() + 1);
+      if (old != nullptr) {
+        retired.reserve(retired.size() + 1);
+      }
+    } catch (...) {
+      destroy_built();
+      return nullptr;
+    }
+    owned.emplace_back(is_obj, built);
+    if (old != nullptr) {
+      retired.emplace_back(old);
+    }
+    current.store(nt.release(), std::memory_order_release);
+    return built;
+  }
+};
+
+FSJ_NOINLINE DocIndexCache *ensure_doc_indices(DocumentObject *owner) {
+  DocIndexCache *c = owner->indices.load(std::memory_order_acquire);
+  if (c != nullptr) {
+    return c;
+  }
+  DocIndexCache *built = new (std::nothrow) DocIndexCache();
+  if (built == nullptr) {
+    return nullptr;
+  }
+  DocIndexCache *expected = nullptr;
+  if (owner->indices.compare_exchange_strong(expected, built, std::memory_order_release,
+                                             std::memory_order_acquire)) {
+    return built;
+  }
+  delete built;
+  return expected;
+}
+
+// Indexed object lookup at tape offset `start` (used by both ProxyObject and at_pointer).
+inline size_t find_key_indexed(DocumentObject *owner, const uint64_t *tape, const uint8_t *strings,
+                               size_t start, const char *s, size_t len,
+                               std::atomic<void *> *proxy_slot = nullptr) {
+  DocIndexCache *cache = owner->indices.load(std::memory_order_acquire);
+  if (cache != nullptr) {
+    if (auto *idx = static_cast<ObjectIndex *>(cache->find(uint32_t(start)))) {
+      if (proxy_slot != nullptr) {
+        proxy_slot->store(idx, std::memory_order_release);
+      }
+      return idx->find(tape, strings, s, len);
+    }
+  }
+  size_t count = count_of(tape, start);
+  if (count >= 16) {
+    if (cache == nullptr) {
+      cache = ensure_doc_indices(owner);
+    }
+    if (cache != nullptr && cache->bump(uint32_t(start)) >= 2) {
+      if (auto *idx = static_cast<ObjectIndex *>(
+              cache->get_or_build(tape, strings, uint32_t(start), count, true))) {
+        if (proxy_slot != nullptr) {
+          proxy_slot->store(idx, std::memory_order_release);
+        }
+        return idx->find(tape, strings, s, len);
+      }
+    }
+  }
+  return find_key_in(tape, strings, start, s, len);
+}
+
 // Tape index of element k of the array a, or 0.
 size_t find_index(ProxyObject *a, size_t k) {
   const uint64_t *tape = tape_of(a->owner);
@@ -1397,24 +1594,38 @@ size_t find_index(ProxyObject *a, size_t k) {
   if (idx != nullptr) {
     return idx->at(tape, k);
   }
+  DocIndexCache *cache = a->owner->indices.load(std::memory_order_acquire);
+  if (cache != nullptr) {
+    if (auto *cached = static_cast<ArrayIndex *>(cache->find(uint32_t(a->start)))) {
+      a->index.store(cached, std::memory_order_release);
+      return cached->at(tape, k);
+    }
+  }
   uint64_t c = a->cursor.load(std::memory_order_relaxed);
   size_t prev_k = size_t(c >> 32);
-  // A backward jump to a non-trivial index on a larger array: build a strided
-  // offset index once so random access becomes O(1) instead of O(N).
-  if (c != 0 && prev_k > k && k >= 16) {
+  // Build a strided offset index on backward jumps, or repeated non-trivial
+  // accesses across fresh ProxyObjects viewing the same array.
+  if (k >= 16) {
     size_t count = count_of(tape, a->start);
     if (count >= 32) {
-      ArrayIndex *built = build_array_index(tape, a->start, count);
-      if (built != nullptr) {
-        void *expected = nullptr;
-        if (a->index.compare_exchange_strong(expected, built, std::memory_order_release,
-                                             std::memory_order_acquire)) {
-          idx = built;
-        } else {
-          delete built;
-          idx = static_cast<ArrayIndex *>(expected);
+      bool trigger = (c != 0 && prev_k > k);
+      if (!trigger) {
+        if (cache == nullptr) {
+          cache = ensure_doc_indices(a->owner);
         }
-        return idx->at(tape, k);
+        trigger = cache != nullptr && cache->bump(uint32_t(a->start)) >= 2;
+      }
+      if (trigger) {
+        if (cache == nullptr) {
+          cache = ensure_doc_indices(a->owner);
+        }
+        if (cache != nullptr) {
+          if (auto *built = static_cast<ArrayIndex *>(
+                  cache->get_or_build(tape, nullptr, uint32_t(a->start), count, false))) {
+            a->index.store(built, std::memory_order_release);
+            return built->at(tape, k);
+          }
+        }
       }
     }
   }
@@ -1427,11 +1638,46 @@ size_t find_index(ProxyObject *a, size_t k) {
   return i;
 }
 
+// Indexed array lookup at tape offset `start` (used by at_pointer).
+inline size_t find_array_indexed(DocumentObject *owner, const uint64_t *tape, size_t start,
+                                 size_t k) {
+  DocIndexCache *cache = owner->indices.load(std::memory_order_acquire);
+  if (cache != nullptr) {
+    if (auto *idx = static_cast<ArrayIndex *>(cache->find(uint32_t(start)))) {
+      return idx->at(tape, k);
+    }
+  }
+  if (k >= 16) {
+    size_t count = count_of(tape, start);
+    if (count >= 32) {
+      if (cache == nullptr) {
+        cache = ensure_doc_indices(owner);
+      }
+      if (cache != nullptr && cache->bump(uint32_t(start)) >= 2) {
+        if (auto *idx = static_cast<ArrayIndex *>(
+                cache->get_or_build(tape, nullptr, uint32_t(start), count, false))) {
+          return idx->at(tape, k);
+        }
+      }
+    }
+  }
+  return walk_to(tape, start + 1, 0, k, close_of(tape, start));
+}
+
 // Follows a JSON Pointer (RFC 6901) from the value at tape index i.
 PyObject *at_pointer(DocumentObject *owner, size_t i, PyObject *arg) {
   Py_ssize_t plen;
-  const char *p = PyUnicode_Check(arg) ? PyUnicode_AsUTF8AndSize(arg, &plen)
-                                       : nullptr;
+  const char *p;
+  if (PyUnicode_Check(arg)) {
+    if (PyUnicode_IS_COMPACT_ASCII(arg)) {
+      p = static_cast<const char *>(PyUnicode_DATA(arg));
+      plen = PyUnicode_GET_LENGTH(arg);
+    } else {
+      p = PyUnicode_AsUTF8AndSize(arg, &plen);
+    }
+  } else {
+    p = nullptr;
+  }
   if (p == nullptr) {
     if (!PyErr_Occurred()) {
       PyErr_SetString(PyExc_TypeError, "JSON pointer must be a str");
@@ -1443,29 +1689,37 @@ PyObject *at_pointer(DocumentObject *owner, size_t i, PyObject *arg) {
     return nullptr;
   }
   const uint64_t *tape = tape_of(owner);
+  const uint8_t *strings = owner->doc->string_buf.get();
   const char *end = p + plen;
   const char *cur = p;
-  std::string token;
+  std::string unescaped;
   while (cur < end) {
     cur++; // '/'
     const char *stop = static_cast<const char *>(memchr(cur, '/', size_t(end - cur)));
     if (stop == nullptr) {
       stop = end;
     }
-    token.assign(cur, size_t(stop - cur));
+    const char *tok = cur;
+    size_t tok_len = size_t(stop - cur);
     cur = stop;
-    for (size_t t = token.find('~'); t != std::string::npos; t = token.find('~', t + 1)) {
-      if (t + 1 >= token.size() || (token[t + 1] != '0' && token[t + 1] != '1')) {
-        PyErr_Format(PyExc_ValueError, "invalid JSON pointer: %R", arg);
-        return nullptr;
+    if (memchr(tok, '~', tok_len) != nullptr) {
+      unescaped.assign(tok, tok_len);
+      for (size_t t = unescaped.find('~'); t != std::string::npos;
+           t = unescaped.find('~', t + 1)) {
+        if (t + 1 >= unescaped.size() || (unescaped[t + 1] != '0' && unescaped[t + 1] != '1')) {
+          PyErr_Format(PyExc_ValueError, "invalid JSON pointer: %R", arg);
+          return nullptr;
+        }
+        unescaped.replace(t, 2, unescaped[t + 1] == '0' ? "~" : "/");
       }
-      token.replace(t, 2, token[t + 1] == '0' ? "~" : "/");
+      tok = unescaped.data();
+      tok_len = unescaped.size();
     }
     uint8_t type = uint8_t(tape[i] >> 56);
     if (type == '{') {
-      size_t v = find_key(owner, i, token.data(), token.size());
+      size_t v = find_key_indexed(owner, tape, strings, i, tok, tok_len);
       if (v == 0) {
-        PyObject *k = PyUnicode_FromStringAndSize(token.data(), Py_ssize_t(token.size()));
+        PyObject *k = PyUnicode_FromStringAndSize(tok, Py_ssize_t(tok_len));
         if (k != nullptr) {
           PyErr_SetObject(PyExc_KeyError, k);
           Py_DECREF(k);
@@ -1474,10 +1728,10 @@ PyObject *at_pointer(DocumentObject *owner, size_t i, PyObject *arg) {
       }
       i = v;
     } else if (type == '[') {
-      bool digits = !token.empty() && (token.size() == 1 || token[0] != '0') &&
-                    token.size() <= 10;
+      bool digits = tok_len > 0 && (tok_len == 1 || tok[0] != '0') && tok_len <= 10;
       size_t k = 0;
-      for (char ch : token) {
+      for (size_t c = 0; c < tok_len; c++) {
+        char ch = tok[c];
         digits = digits && ch >= '0' && ch <= '9';
         k = k * 10 + size_t(ch - '0');
       }
@@ -1485,7 +1739,7 @@ PyObject *at_pointer(DocumentObject *owner, size_t i, PyObject *arg) {
         PyErr_Format(PyExc_IndexError, "invalid array index in JSON pointer: %R", arg);
         return nullptr;
       }
-      i = walk_to(tape, i + 1, 0, k, close_of(tape, i));
+      i = find_array_indexed(owner, tape, i, k);
       if (i == 0) {
         PyErr_Format(PyExc_IndexError, "array index out of range in JSON pointer: %R", arg);
         return nullptr;
@@ -1511,13 +1765,68 @@ struct FieldStep {
 
 // The pointers as a tree, for the On-Demand and DOM walks: a node per
 // step, its children the next steps, and the fields that end there.
+struct FieldKidSlot {
+  uint32_t hash = 0;
+  int32_t kid = -1; // -1 means empty
+};
+
 struct FieldNode {
   std::string key;
   size_t index = SIZE_MAX;     // the step as an array index, or SIZE_MAX
   std::vector<size_t> ends;    // the fields whose pointer ends here
   std::vector<FieldNode> kids;
   size_t index_kids = 0;       // kids whose step is an array index
+  size_t max_index = 0;        // largest array index among kids
   bool any_kid_has_backslash = false;
+  uint64_t key_len_mask = 0;   // bit k set iff some kid key has length k (< 64)
+  bool has_long_key = false;
+  std::vector<FieldKidSlot> kid_table;
+  size_t kid_table_mask = 0;
+  std::vector<int32_t> index_map; // direct map for small array indices (< 256)
+
+  inline int32_t find_kid(const char *s, size_t len) const {
+    if (!has_long_key && (len >= 64 || !(key_len_mask & (uint64_t(1) << len)))) {
+      return -1;
+    }
+    if (!kid_table.empty()) {
+      uint32_t h = hash_bytes32(s, len);
+      const FieldKidSlot *tab = kid_table.data();
+      size_t mask = kid_table_mask;
+      for (size_t pos = h & mask;; pos = (pos + 1) & mask) {
+        int32_t k = tab[pos].kid;
+        if (k < 0) {
+          return -1;
+        }
+        if (tab[pos].hash == h && kids[size_t(k)].key.size() == len &&
+            memcmp(kids[size_t(k)].key.data(), s, len) == 0) {
+          return k;
+        }
+      }
+    }
+    size_t nk = kids.size();
+    for (size_t k = 0; k < nk; k++) {
+      if (kids[k].key.size() == len && memcmp(kids[k].key.data(), s, len) == 0) {
+        return int32_t(k);
+      }
+    }
+    return -1;
+  }
+
+  inline int32_t find_index_kid(size_t idx) const {
+    if (idx > max_index) {
+      return -1;
+    }
+    if (!index_map.empty()) {
+      return idx < index_map.size() ? index_map[idx] : -1;
+    }
+    size_t nk = kids.size();
+    for (size_t k = 0; k < nk; k++) {
+      if (kids[k].index == idx) {
+        return int32_t(k);
+      }
+    }
+    return -1;
+  }
 };
 
 struct Fields {
@@ -1653,15 +1962,53 @@ Fields *compile_fields(PyObject *spec, PyObject *dflt) {
     node->ends.push_back(size_t(n));
   }
   Py_DECREF(seq);
-  // Checked once the tree is complete (kids move while it grows).
-  std::vector<const FieldNode *> todo{&f->root};
+  // Finalize lookup tables and check On-Demand eligibility once the tree is complete.
+  std::vector<FieldNode *> todo{&f->root};
   while (!todo.empty()) {
-    const FieldNode *node = todo.back();
+    FieldNode *node = todo.back();
     todo.pop_back();
     if (!node->ends.empty() && (!node->kids.empty() || node == &f->root)) {
       f->on_demand = false;
     }
-    for (const FieldNode &k : node->kids) {
+    size_t nk = node->kids.size();
+    for (size_t k = 0; k < nk; k++) {
+      const FieldNode &kid = node->kids[k];
+      if (kid.key.size() < 64) {
+        node->key_len_mask |= (uint64_t(1) << kid.key.size());
+      } else {
+        node->has_long_key = true;
+      }
+      if (kid.index != SIZE_MAX && kid.index > node->max_index) {
+        node->max_index = kid.index;
+      }
+    }
+    if (nk >= 4) {
+      size_t cap = 16;
+      while (cap < nk * 2) {
+        cap <<= 1;
+      }
+      node->kid_table.assign(cap, FieldKidSlot{});
+      node->kid_table_mask = cap - 1;
+      for (size_t k = 0; k < nk; k++) {
+        const std::string &key = node->kids[k].key;
+        uint32_t h = hash_bytes32(key.data(), key.size());
+        for (size_t pos = h & node->kid_table_mask;; pos = (pos + 1) & node->kid_table_mask) {
+          if (node->kid_table[pos].kid < 0) {
+            node->kid_table[pos] = FieldKidSlot{h, int32_t(k)};
+            break;
+          }
+        }
+      }
+    }
+    if (node->index_kids >= 4 && node->max_index < 256) {
+      node->index_map.assign(node->max_index + 1, -1);
+      for (size_t k = 0; k < nk; k++) {
+        if (node->kids[k].index != SIZE_MAX) {
+          node->index_map[node->kids[k].index] = int32_t(k);
+        }
+      }
+    }
+    for (FieldNode &k : node->kids) {
       todo.push_back(&k);
     }
   }
@@ -1700,20 +2047,20 @@ bool extract_dom_walk(const uint64_t *tape, const uint8_t *strings, Builder &b, 
       uint32_t l;
       memcpy(&l, strings + off, sizeof(l));
       const char *ks = reinterpret_cast<const char *>(strings + off + sizeof(uint32_t));
-      for (size_t k = 0; k < nk; k++) {
-        bool already = nk <= 64 ? ((taken_mask >> k) & 1) != 0 : taken_big[k] != 0;
-        if (!already && node.kids[k].key.size() == l &&
-            memcmp(node.kids[k].key.data(), ks, l) == 0) {
+      int32_t k = node.find_kid(ks, l);
+      if (k >= 0) {
+        size_t ku = size_t(k);
+        bool already = nk <= 64 ? ((taken_mask >> ku) & 1) != 0 : taken_big[ku] != 0;
+        if (!already) {
           if (nk <= 64) {
-            taken_mask |= (uint64_t(1) << k);
+            taken_mask |= (uint64_t(1) << ku);
           } else {
-            taken_big[k] = 1;
+            taken_big[ku] = 1;
           }
-          if (!extract_dom_walk(tape, strings, b, j + 1, node.kids[k], out)) {
+          if (!extract_dom_walk(tape, strings, b, j + 1, node.kids[ku], out)) {
             return false;
           }
           left--;
-          break;
         }
       }
     }
@@ -1721,15 +2068,14 @@ bool extract_dom_walk(const uint64_t *tape, const uint8_t *strings, Builder &b, 
     size_t left = node.index_kids;
     size_t end = close_of(tape, i);
     size_t idx = 0;
-    for (size_t j = i + 1; j < end && left > 0; j = skip(tape, j), idx++) {
-      for (size_t k = 0; k < nk; k++) {
-        if (node.kids[k].index == idx) {
-          if (!extract_dom_walk(tape, strings, b, j, node.kids[k], out)) {
-            return false;
-          }
-          left--;
-          break;
+    for (size_t j = i + 1; j < end && left > 0 && idx <= node.max_index;
+         j = skip(tape, j), idx++) {
+      int32_t k = node.find_index_kid(idx);
+      if (k >= 0) {
+        if (!extract_dom_walk(tape, strings, b, j, node.kids[size_t(k)], out)) {
+          return false;
         }
+        left--;
       }
     }
   }
@@ -1832,6 +2178,7 @@ void free_copy(document *d);
 void document_dealloc(PyObject *self) {
   PyTypeObject *tp = Py_TYPE(self);
   DocumentObject *owner = reinterpret_cast<DocumentObject *>(self);
+  delete owner->indices.load(std::memory_order_relaxed);
   if (owner->copied) {
     free_copy(owner->doc);
   } else {
@@ -1860,14 +2207,6 @@ inline ProxyObject *proxy(PyObject *self) {
 void proxy_dealloc(PyObject *self) {
   PyTypeObject *tp = Py_TYPE(self);
   ProxyObject *p = proxy(self);
-  void *idx = p->index.load(std::memory_order_relaxed);
-  if (idx != nullptr) {
-    if (tp == ObjectType) {
-      delete static_cast<ObjectIndex *>(idx);
-    } else {
-      delete static_cast<ArrayIndex *>(idx);
-    }
-  }
   Py_DECREF(p->owner);
   PyObject_Free(self);
   Py_DECREF(tp);
@@ -1930,25 +2269,7 @@ size_t object_lookup(PyObject *self, PyObject *key) {
   if (idx != nullptr) {
     return idx->find(tape, strings, s, size_t(len));
   }
-  uint64_t lookups = p->cursor.fetch_add(1, std::memory_order_relaxed);
-  if (lookups >= 2) {
-    size_t count = count_of(tape, p->start);
-    if (count >= 16) {
-      ObjectIndex *built = build_object_index(tape, strings, p->start, count);
-      if (built != nullptr) {
-        void *expected = nullptr;
-        if (p->index.compare_exchange_strong(expected, built, std::memory_order_release,
-                                             std::memory_order_acquire)) {
-          idx = built;
-        } else {
-          delete built;
-          idx = static_cast<ObjectIndex *>(expected);
-        }
-        return idx->find(tape, strings, s, size_t(len));
-      }
-    }
-  }
-  return find_key_in(tape, strings, p->start, s, size_t(len));
+  return find_key_indexed(p->owner, tape, strings, p->start, s, size_t(len), &p->index);
 }
 
 PyObject *object_subscript(PyObject *self, PyObject *key) {
@@ -2215,6 +2536,7 @@ PyObject *view_of(document *d, bool copied = false) {
     return nullptr;
   }
   owner->doc = d;
+  new (&owner->indices) std::atomic<DocIndexCache *>(nullptr);
   owner->copied = copied;
   PyObject *root = value_at(owner, 1); // skip the root entry
   Py_DECREF(owner);
@@ -3242,6 +3564,7 @@ template <bool Stream> struct EncoderT {
   bool ascii_output = true; // ensure_ascii, and ASCII separators and indent
   bool allow_nan = true;
   bool sort_keys = false;
+  bool skipkeys = false;
   bool borrowed = false; // !Stream, no default_fn, GIL held: no per-item refcount churn
   bool restart = false;  // Python code may run (dict subclass / non-str sort): retry unborrowed
   SepMode sep_mode = SEP_DEFAULT;
@@ -3250,6 +3573,7 @@ template <bool Stream> struct EncoderT {
   std::string key_sep = ": ";
   bool has_indent = false;
   std::string indent;
+  std::string indent_buf; // '\n' + up to 32 copies of indent for single-memcpy newline_indent
   int level = 0;
   PyObject *path_stack[64]; // containers being encoded (stack fast path)
   size_t path_len = 0;
@@ -3284,6 +3608,14 @@ template <bool Stream> struct EncoderT {
   void finalize_sep_mode() {
     if (has_indent) {
       sep_mode = SEP_CUSTOM;
+      if (!indent.empty() && indent.size() <= 16) {
+        indent_buf.clear();
+        indent_buf.reserve(1 + 32 * indent.size());
+        indent_buf.push_back('\n');
+        for (int i = 0; i < 32; i++) {
+          indent_buf.append(indent);
+        }
+      }
     } else if (item_sep == ", " && key_sep == ": ") {
       sep_mode = SEP_DEFAULT;
     } else if (item_sep == "," && key_sep == ":") {
@@ -3383,7 +3715,15 @@ template <bool Stream> struct EncoderT {
     }
   }
 
-  FSJ_NOINLINE void newline_indent() {
+  inline void newline_indent() {
+    if (indent.empty()) {
+      out.push_back('\n');
+      return;
+    }
+    if (level <= 32 && !indent_buf.empty()) {
+      out.append(indent_buf.data(), 1 + size_t(level) * indent.size());
+      return;
+    }
     out.push_back('\n');
     for (int i = 0; i < level; i++) {
       out.append(indent);
@@ -3666,40 +4006,50 @@ template <bool Stream> struct EncoderT {
     return ENCODE_OK;
   }
 
-  FSJ_ALWAYS_INLINE int encode_item(PyObject *key, PyObject *value, bool first) {
+  FSJ_ALWAYS_INLINE int encode_item(PyObject *key, PyObject *value, bool &first) {
     if (PyUnicode_CheckExact(key)) {
       EncodedKey *e = keys == nullptr ? nullptr
                                       : &keys[(reinterpret_cast<uintptr_t>(key) >> 4) &
                                               (ENCODED_KEY_CACHE_SIZE - 1)];
-      if (e != nullptr && e->key == key && sep_mode != SEP_CUSTOM &&
-          (!ensure_ascii || e->ensure_ascii_ok)) {
-        char *d = out.reserve(ENCODED_KEY_MAX + 6);
-        if (!first) {
+      if (e != nullptr && e->key == key && (!ensure_ascii || e->ensure_ascii_ok)) {
+        if (sep_mode != SEP_CUSTOM) {
+          char *d = out.reserve(ENCODED_KEY_MAX + 6);
+          if (!first) {
+            if (sep_mode == SEP_DEFAULT) {
+              d[0] = ',';
+              d[1] = ' ';
+              d += 2;
+            } else {
+              *d++ = ',';
+            }
+          }
+          memcpy(d, e->text, ENCODED_KEY_MAX);
+          d += e->len;
           if (sep_mode == SEP_DEFAULT) {
-            d[0] = ',';
+            d[0] = ':';
             d[1] = ' ';
             d += 2;
           } else {
-            *d++ = ',';
+            *d++ = ':';
           }
-        }
-        memcpy(d, e->text, ENCODED_KEY_MAX);
-        d += e->len;
-        if (sep_mode == SEP_DEFAULT) {
-          d[0] = ':';
-          d[1] = ' ';
-          d += 2;
+          out.len = size_t(d - out.buf);
         } else {
-          *d++ = ':';
+          begin_item(first);
+          memcpy(out.reserve(ENCODED_KEY_MAX), e->text, ENCODED_KEY_MAX);
+          out.len += e->len;
+          write_key_sep();
         }
-        out.len = size_t(d - out.buf);
       } else {
         int rc = encode_str_key_miss(key, e, first);
         if (rc != ENCODE_OK) {
           return rc;
         }
       }
+      first = false;
       return encode(value);
+    }
+    if (!PyUnicode_Check(key) && !PyLong_Check(key) && !PyFloat_Check(key) && key != Py_None) {
+      return skipkeys ? ENCODE_OK : ENCODE_FALLBACK;
     }
     begin_item(first);
     int rc = encode_key_other(key);
@@ -3707,13 +4057,14 @@ template <bool Stream> struct EncoderT {
       return rc;
     }
     write_key_sep();
+    first = false;
     return encode(value);
   }
 
   // Fast C++ sorting for exact dicts with exact str keys (avoids PyDict_Items
   // + PyList_Sort tuple allocation). Falls back to Python sorting if any key
   // is not an exact str (preserving exact TypeError on incomparable keys).
-  FSJ_NOINLINE int encode_dict_sorted_str(PyObject *o) {
+  FSJ_NOINLINE int encode_dict_sorted_str(PyObject *o, bool &first) {
     struct SortItem {
       PyObject *key;
       PyObject *value;
@@ -3753,7 +4104,7 @@ template <bool Stream> struct EncoderT {
       int rc = ENCODE_OK;
       for (Py_ssize_t i = 0; rc == ENCODE_OK && i < PyList_GET_SIZE(items); i++) {
         PyObject *pair = PyList_GET_ITEM(items, i);
-        rc = encode_item(PyTuple_GET_ITEM(pair, 0), PyTuple_GET_ITEM(pair, 1), i == 0);
+        rc = encode_item(PyTuple_GET_ITEM(pair, 0), PyTuple_GET_ITEM(pair, 1), first);
         if (rc == ENCODE_OK) {
           rc = maybe_flush();
         }
@@ -3772,7 +4123,7 @@ template <bool Stream> struct EncoderT {
     int rc = ENCODE_OK;
     if (borrowed) {
       for (Py_ssize_t i = 0; rc == ENCODE_OK && i < count; i++) {
-        rc = encode_item(arr[i].key, arr[i].value, i == 0);
+        rc = encode_item(arr[i].key, arr[i].value, first);
       }
     } else {
       for (Py_ssize_t i = 0; i < count; i++) {
@@ -3780,7 +4131,7 @@ template <bool Stream> struct EncoderT {
         Py_INCREF(arr[i].value);
       }
       for (Py_ssize_t i = 0; rc == ENCODE_OK && i < count; i++) {
-        rc = encode_item(arr[i].key, arr[i].value, i == 0);
+        rc = encode_item(arr[i].key, arr[i].value, first);
         if (rc == ENCODE_OK) {
           rc = maybe_flush();
         }
@@ -3791,6 +4142,15 @@ template <bool Stream> struct EncoderT {
       }
     }
     return rc;
+  }
+
+  inline void finish_dict(bool first) {
+    if (first) {
+      level--;
+      out.push_back('}');
+    } else {
+      close('}');
+    }
   }
 
   FSJ_NOINLINE int encode_dict(PyObject *o) {
@@ -3805,28 +4165,27 @@ template <bool Stream> struct EncoderT {
     out.push_back('{');
     level++;
     int rc = ENCODE_OK;
+    bool first = true;
 #ifndef Py_GIL_DISABLED
     if (borrowed && !PyDict_CheckExact(o)) {
       restart = true;
       return ENCODE_ERROR;
     }
     if (sort_keys && PyDict_CheckExact(o)) {
-      rc = encode_dict_sorted_str(o);
+      rc = encode_dict_sorted_str(o, first);
       if (rc == ENCODE_OK) {
-        close('}');
+        finish_dict(first);
       }
       return rc;
     }
     if (borrowed && PyDict_CheckExact(o)) {
       Py_ssize_t pos = 0;
       PyObject *key, *value;
-      bool first = true;
       while (rc == ENCODE_OK && PyDict_Next(o, &pos, &key, &value)) {
         rc = encode_item(key, value, first);
-        first = false;
       }
       if (rc == ENCODE_OK) {
-        close('}');
+        finish_dict(first);
       }
       return rc;
     }
@@ -3848,7 +4207,7 @@ template <bool Stream> struct EncoderT {
           rc = ENCODE_FALLBACK;
           break;
         }
-        rc = encode_item(PyTuple_GET_ITEM(pair, 0), PyTuple_GET_ITEM(pair, 1), i == 0);
+        rc = encode_item(PyTuple_GET_ITEM(pair, 0), PyTuple_GET_ITEM(pair, 1), first);
         if (rc == ENCODE_OK) {
           rc = maybe_flush();
         }
@@ -3857,7 +4216,6 @@ template <bool Stream> struct EncoderT {
     } else {
       Py_ssize_t pos = 0;
       PyObject *key, *value;
-      bool first = true;
       while (rc == ENCODE_OK && PyDict_Next(o, &pos, &key, &value)) {
         Py_INCREF(key);
         Py_INCREF(value);
@@ -3868,11 +4226,10 @@ template <bool Stream> struct EncoderT {
         }
         Py_DECREF(key);
         Py_DECREF(value);
-        first = false;
       }
     }
     if (rc == ENCODE_OK) {
-      close('}');
+      finish_dict(first);
     }
     return rc;
   }
@@ -4028,9 +4385,7 @@ bool configure_kw(Encoder &e, PyObject *k, PyObject *v, PyObject *&indent, PyObj
   } else if (strcmp(name, "sort_keys") == 0) {
     e.sort_keys = truth;
   } else if (strcmp(name, "skipkeys") == 0) {
-    if (truth) {
-      return false;
-    }
+    e.skipkeys = truth;
   } else if (strcmp(name, "check_circular") == 0) {
     // Cycles go to json.dumps, which honors the flag.
   } else if (strcmp(name, "default") == 0) {
@@ -5184,6 +5539,7 @@ struct StreamObject {
   const char *buf;
   size_t len;
   size_t batch_size;
+  size_t cur_batch_size; // shrinks temporarily after fallback to avoid 1MB re-parse
   simdjson::stream_format format;
   bool lazy;
   bool done;
@@ -5196,6 +5552,8 @@ struct StreamObject {
   size_t close;
   PyObject *text;  // the input as str, built on the error path
   size_t text_len; // bytes of buf that `text` covers (len, or more for a chunk)
+  size_t char_byte;    // cached byte offset for incremental UTF-8 char_index
+  Py_ssize_t char_cp;  // cached code-point index at char_byte
   bool no_fallback;   // a chunk of a parallel run: do not call json (see run_chunk)
   bool need_fallback; // set instead of calling json, with no_fallback
   bool borrowed_parser; // p is this thread's chunk parser (not deleted)
@@ -5270,6 +5628,20 @@ PyObject *stream_text(StreamObject *s) {
   return s->text;
 }
 
+// Incremental UTF-8 code-point index for StreamObject (O(1) for ASCII,
+// O(delta) for monotonic non-ASCII fallbacks).
+inline Py_ssize_t stream_char_index(StreamObject *s, PyObject *text, size_t at) {
+  if (PyUnicode_IS_COMPACT_ASCII(text)) {
+    return Py_ssize_t(at);
+  }
+  if (at >= s->char_byte) {
+    s->char_cp += char_index(s->buf + s->char_byte, at - s->char_byte);
+    s->char_byte = at;
+    return s->char_cp;
+  }
+  return char_index(s->buf, at);
+}
+
 // Raises JSONDecodeError at byte offset pos of the input.
 void stream_error(StreamObject *s, const char *msg, size_t pos) {
   PyObject *text = stream_text(s);
@@ -5277,7 +5649,7 @@ void stream_error(StreamObject *s, const char *msg, size_t pos) {
     return;
   }
   PyObject *exc = PyObject_CallFunction(JSONDecodeError, "sOn", msg, text,
-                                        char_index(s->buf, pos));
+                                        stream_char_index(s, text, pos));
   if (exc != nullptr) {
     PyErr_SetObject(JSONDecodeError, exc);
     Py_DECREF(exc);
@@ -5307,8 +5679,12 @@ bool stream_start(StreamObject *s, size_t at) {
       at = skip_separators(s, at);
     }
   }
-  auto r = s->p->parse_many(reinterpret_cast<const uint8_t *>(s->buf) + at,
-                            at < end ? end - at : 0, s->batch_size, fmt);
+  size_t rem = at < end ? end - at : 0;
+#ifdef SIMDJSON_THREADS_ENABLED
+  s->p->threaded = !s->chunk && s->cur_batch_size >= s->batch_size && rem > s->cur_batch_size;
+#endif
+  auto r = s->p->parse_many(reinterpret_cast<const uint8_t *>(s->buf) + at, rem, s->cur_batch_size,
+                            fmt);
   simdjson::error_code err = std::move(r).get(*s->stream);
   if (err) {
     stream_error(s, simdjson::error_message(err), at);
@@ -5394,28 +5770,69 @@ PyObject *stream_value(StreamObject *s) {
 // simdjson rejected the document after last_end. json decides, as in loads:
 // return the value it accepts and resume after it, or raise its error.
 PyObject *stream_fallback(StreamObject *s) {
+  using simdjson::stream_format;
   size_t at = skip_separators(s, s->last_end);
-  PyObject *text = stream_text(s);
-  if (text == nullptr) {
-    return nullptr;
+  PyObject *value = nullptr;
+  // Fast path for single-line fallback records (e.g. NaN, 1e400, \ud800 in
+  // NDJSON/whitespace/json_seq): decode only the current line so we avoid
+  // decoding the entire multi-MB stream to str and scanning char_index.
+  if (s->text == nullptr &&
+      (s->format == stream_format::whitespace_delimited ||
+       s->format == stream_format::newline_delimited ||
+       s->format == stream_format::json_sequence)) {
+    char delim = s->format == stream_format::json_sequence ? '\x1e' : '\n';
+    size_t rem = s->len - at;
+    size_t scan = rem < 65536 ? rem : 65536;
+    const char *eol = static_cast<const char *>(memchr(s->buf + at, delim, scan));
+    size_t line_end = eol != nullptr ? size_t(eol - s->buf) : (rem <= 65536 ? s->len : 0);
+    if (line_end > at) {
+      PyObject *line_str = PyUnicode_DecodeUTF8(s->buf + at, Py_ssize_t(line_end - at), nullptr);
+      if (line_str != nullptr) {
+        PyObject *r = PyObject_CallFunction(json_raw_decode, "On", line_str, Py_ssize_t(0));
+        if (r != nullptr) {
+          Py_ssize_t end = PyLong_AsSsize_t(PyTuple_GET_ITEM(r, 1));
+          if (end >= 0) {
+            value = Py_NewRef(PyTuple_GET_ITEM(r, 0));
+            s->last_end = at + (PyUnicode_IS_COMPACT_ASCII(line_str)
+                                    ? size_t(end)
+                                    : byte_offset(s->buf + at, line_end - at, 0, end));
+          } else {
+            PyErr_Clear();
+          }
+          Py_DECREF(r);
+        } else {
+          PyErr_Clear(); // multi-line doc or real syntax error: let full text decide
+        }
+        Py_DECREF(line_str);
+      } else {
+        PyErr_Clear();
+      }
+    }
   }
-  Py_ssize_t start = char_index(s->buf, at);
-  PyObject *r = PyObject_CallFunction(json_raw_decode, "On", text, start);
-  if (r == nullptr) {
-    reraise_decode_error(); // as in loads
-    return nullptr;
+  if (value == nullptr) {
+    PyObject *text = stream_text(s);
+    if (text == nullptr) {
+      return nullptr;
+    }
+    Py_ssize_t start = stream_char_index(s, text, at);
+    PyObject *r = PyObject_CallFunction(json_raw_decode, "On", text, start);
+    if (r == nullptr) {
+      reraise_decode_error(); // as in loads
+      return nullptr;
+    }
+    value = Py_NewRef(PyTuple_GET_ITEM(r, 0));
+    Py_ssize_t end = PyLong_AsSsize_t(PyTuple_GET_ITEM(r, 1));
+    Py_DECREF(r);
+    if (end < 0) {
+      Py_DECREF(value);
+      return nullptr;
+    }
+    s->last_end = PyUnicode_IS_COMPACT_ASCII(text)
+                      ? size_t(end)
+                      : byte_offset(s->buf, s->len, at, end - start);
   }
-  PyObject *value = Py_NewRef(PyTuple_GET_ITEM(r, 0));
-  Py_ssize_t end = PyLong_AsSsize_t(PyTuple_GET_ITEM(r, 1));
-  Py_DECREF(r);
-  if (end < 0) {
-    Py_DECREF(value);
-    return nullptr;
-  }
-  s->last_end = byte_offset(s->buf, s->len, at, end - start);
   // Between documents, the formats other than white space need their
   // separator: json decoded one document, not the separator after it.
-  using simdjson::stream_format;
   size_t next = s->last_end;
   while (next < s->len && json_space(s->buf[next])) {
     next++;
@@ -5431,6 +5848,15 @@ PyObject *stream_fallback(StreamObject *s) {
     return nullptr;
   }
   s->active = false; // resume with simdjson after this document
+  // Use a smaller restart batch on whitespace/lines streams so frequent
+  // fallbacks do not re-run simdjson Stage 1 over 1 MB on every fallback.
+  if (s->format == stream_format::whitespace_delimited ||
+      s->format == stream_format::newline_delimited) {
+    s->cur_batch_size = std::min(s->batch_size, size_t(4096));
+    if (s->fields != nullptr && s->fields->on_demand) {
+      s->on_demand = true;
+    }
+  }
   if (s->fields != nullptr) {
     PyObject *v = extract_fields_py(value, *s->fields);
     Py_DECREF(value);
@@ -5670,34 +6096,22 @@ template <typename V> bool od_walk(V &&v, const FieldNode &node, OdWalk &w, bool
         return false;
       }
       std::string_view key = f.escaped_key();
-      bool matched = false;
+      int32_t k = -1;
       if (!node.any_kid_has_backslash) {
-        for (size_t k = 0; k < n; k++) {
-          if (!taken(k) && node.kids[k].key == key) {
-            take(k);
-            if (!od_step(f.value(), node.kids[k], w)) {
-              return false;
-            }
-            left--;
-            matched = true;
-            break;
-          }
-        }
+        k = node.find_kid(key.data(), key.size());
       }
-      if (!matched && (node.any_kid_has_backslash || key.find('\\') != std::string_view::npos)) {
+      if (k < 0 && (node.any_kid_has_backslash || key.find('\\') != std::string_view::npos)) {
         if (key.find('\\') != std::string_view::npos && f.unescaped_key().get(key)) {
           return false;
         }
-        for (size_t k = 0; k < n; k++) {
-          if (!taken(k) && node.kids[k].key == key) {
-            take(k);
-            if (!od_step(f.value(), node.kids[k], w)) {
-              return false;
-            }
-            left--;
-            break;
-          }
+        k = node.find_kid(key.data(), key.size());
+      }
+      if (k >= 0 && !taken(size_t(k))) {
+        take(size_t(k));
+        if (!od_step(f.value(), node.kids[size_t(k)], w)) {
+          return false;
         }
+        left--;
       }
       if (left == 0 && !root) {
         break; // the rest of the object is skipped
@@ -5715,15 +6129,13 @@ template <typename V> bool od_walk(V &&v, const FieldNode &node, OdWalk &w, bool
       if (std::move(item).get(e)) {
         return false;
       }
-      for (size_t k = 0; k < n; k++) {
-        if (node.kids[k].index == i && !taken(k)) {
-          take(k);
-          if (!od_step(e, node.kids[k], w)) {
-            return false;
-          }
-          left--;
-          break;
+      int32_t k = node.find_index_kid(i);
+      if (k >= 0 && !taken(size_t(k))) {
+        take(size_t(k));
+        if (!od_step(e, node.kids[size_t(k)], w)) {
+          return false;
         }
+        left--;
       }
       i++;
       if (left == 0 && !root) {
@@ -5770,7 +6182,11 @@ OdStep od_next(StreamObject *s, PyObject **out) {
     if (at >= s->len) {
       return OdStep::end;
     }
-    if (o.p->iterate_many(s->buf + at, s->len - at, s->batch_size).get(o.stream)) {
+    size_t rem = s->len - at;
+#ifdef SIMDJSON_THREADS_ENABLED
+    o.p->threaded = !s->chunk && s->cur_batch_size >= s->batch_size && rem > s->cur_batch_size;
+#endif
+    if (o.p->iterate_many(s->buf + at, rem, s->cur_batch_size).get(o.stream)) {
       return OdStep::dom;
     }
     o.it = o.stream.begin();
@@ -5802,6 +6218,10 @@ OdStep od_next(StreamObject *s, PyObject **out) {
   // last_end: where the next document starts (only separators before it).
   s->last_end = o.it != o.stream.end() ? o.base + o.it.current_index()
                                        : s->len - o.stream.truncated_bytes();
+  if (s->cur_batch_size < s->batch_size && s->last_end - o.base >= 65536) {
+    s->cur_batch_size = s->batch_size;
+    o.active = false;
+  }
   return OdStep::value;
 }
 
@@ -5824,7 +6244,10 @@ PyObject *od_stream_next(StreamObject *s, bool *dom) {
     return nullptr;
   case OdStep::dom:
     s->on_demand = false;
-    od_free(s);
+    if (s->od != nullptr) {
+      s->od->active = false;
+    }
+    s->cur_batch_size = std::min(s->batch_size, size_t(4096));
     *dom = true;
     return nullptr;
   case OdStep::value:
@@ -5882,12 +6305,22 @@ PyObject *stream_next_locked(StreamObject *s) {
       if (v != nullptr) {
         s->last_end = end;
         ++s->it;
+        if (s->cur_batch_size < s->batch_size && end - s->base >= 65536) {
+          s->cur_batch_size = s->batch_size;
+          s->active = false;
+        }
       }
       return v;
     }
-    if (err == simdjson::CAPACITY && s->batch_size < s->len) {
-      // A document larger than the batch: restart there with larger batches.
-      s->batch_size = std::min(s->len, s->batch_size * 4);
+    if (err == simdjson::CAPACITY &&
+        (s->cur_batch_size < s->batch_size || s->batch_size < s->len)) {
+      // A document larger than the current batch: grow and restart here.
+      if (s->cur_batch_size < s->batch_size) {
+        s->cur_batch_size = std::min(s->batch_size, s->cur_batch_size * 4);
+      } else {
+        s->batch_size = std::min(s->len, s->batch_size * 4);
+        s->cur_batch_size = s->batch_size;
+      }
       s->active = false;
       continue;
     }
@@ -6020,6 +6453,7 @@ bool stream_set_input(StreamObject *s, const char *buf, size_t len) {
     // batch covers the whole input.
     s->batch_size = s->len;
   }
+  s->cur_batch_size = s->batch_size;
   return true;
 }
 
@@ -6131,6 +6565,9 @@ PyObject *make_stream(PyObject *args, PyObject *kwargs, bool lazy, size_t thread
   new (&s->it) document_stream::iterator();
   s->format = fmt;
   s->batch_size = size_t(batch_size);
+  s->cur_batch_size = s->batch_size;
+  s->char_byte = 0;
+  s->char_cp = 0;
   s->lazy = lazy;
   s->done = false;
   s->active = false;
@@ -6224,6 +6661,9 @@ StreamObject *stream_over(StreamObject *whole, size_t from, size_t to, bool chun
   s->len = to;
   s->text_len = block != nullptr ? to : whole->len;
   s->batch_size = whole->batch_size;
+  s->cur_batch_size = whole->batch_size;
+  s->char_byte = 0;
+  s->char_cp = 0;
   s->format = whole->format;
   s->lazy = whole->lazy;
   s->done = false;

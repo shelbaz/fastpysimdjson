@@ -744,3 +744,30 @@ def test_typed_enum_literal_and_specialized_containers():
         loads(b'{"a": true}', type=Dict[str, int])
     with pytest.raises(fastsimdjson.ValidationError):
         loads(b'{"a": 1}', type=Dict[str, str])
+
+
+def test_typed_large_enum_and_literal_hash():
+    # Exercises open-addressed hash tables for Enum and Literal (>= 6 entries),
+    # including common-prefix 8-byte keys ("code_000"..) and >64-byte keys.
+    long_val = "v" * 72
+    members = {f"M{i:03d}": f"code_{i:03d}" for i in range(256)}
+    members["LONG"] = long_val
+    BigStrEnum = enum.Enum("BigStrEnum", members)
+    BigIntEnum = enum.IntEnum("BigIntEnum", {f"N{i:03d}": 1000 + i for i in range(256)})
+    BigLit = Literal[tuple(list(members.values()))]
+
+    raw_s = json.dumps([f"code_{i:03d}" for i in range(256)] + [long_val]).encode()
+    assert loads(raw_s, type=List[BigStrEnum]) == [BigStrEnum[f"M{i:03d}"] for i in range(256)] + [
+        BigStrEnum.LONG
+    ]
+    assert loads(raw_s, type=List[BigLit]) == [f"code_{i:03d}" for i in range(256)] + [long_val]
+
+    raw_i = json.dumps([1000 + i for i in range(256)]).encode()
+    assert loads(raw_i, type=List[BigIntEnum]) == [BigIntEnum[f"N{i:03d}"] for i in range(256)]
+
+    with pytest.raises(fastsimdjson.ValidationError):
+        loads(b'"code_999"', type=BigStrEnum)
+    with pytest.raises(fastsimdjson.ValidationError):
+        loads(b'"code_999"', type=BigLit)
+    with pytest.raises(fastsimdjson.ValidationError):
+        loads(b"9999", type=BigIntEnum)

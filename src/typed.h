@@ -345,7 +345,13 @@ struct TNode {
   std::vector<TFieldSlot> field_table;
   size_t field_table_mask = 0;
   std::vector<TStrLut> str_lut;
+  uint64_t str_lut_len_mask = 0;
+  bool str_lut_has_long = false;
+  std::vector<int32_t> str_lut_table; // -1 means empty, else index into str_lut
+  size_t str_lut_mask = 0;
   std::vector<TIntLut> int_lut;
+  std::vector<int32_t> int_lut_table; // -1 means empty, else index into int_lut
+  size_t int_lut_mask = 0;
   PyObject *bool_lut[2] = {nullptr, nullptr};
   PyObject *none_lut = nullptr;
   PyObject *cls = nullptr;      // borrowed
@@ -518,6 +524,113 @@ void compile_lut_entry(TNode &n, PyObject *key, PyObject *result, bool allow_boo
   }
 }
 
+inline uint32_t hash_i64(int64_t v) {
+  uint64_t x = uint64_t(v);
+  x ^= x >> 33;
+  x *= 0xFF51AFD7ED558CCDULL;
+  x ^= x >> 33;
+  return uint32_t(x);
+}
+
+void finalize_luts(TNode &n) {
+  size_t ns = n.str_lut.size();
+  for (size_t i = 0; i < ns; i++) {
+    size_t len = n.str_lut[i].len;
+    if (len < 64) {
+      n.str_lut_len_mask |= (uint64_t(1) << len);
+    } else {
+      n.str_lut_has_long = true;
+    }
+  }
+  if (ns >= 6) {
+    size_t cap = 16;
+    while (cap < ns * 2) {
+      cap <<= 1;
+    }
+    n.str_lut_table.assign(cap, -1);
+    n.str_lut_mask = cap - 1;
+    for (size_t i = 0; i < ns; i++) {
+      uint32_t h = n.str_lut[i].hash;
+      for (size_t pos = h & n.str_lut_mask;; pos = (pos + 1) & n.str_lut_mask) {
+        if (n.str_lut_table[pos] < 0) {
+          n.str_lut_table[pos] = int32_t(i);
+          break;
+        }
+      }
+    }
+  }
+  size_t ni = n.int_lut.size();
+  if (ni >= 6) {
+    size_t cap = 16;
+    while (cap < ni * 2) {
+      cap <<= 1;
+    }
+    n.int_lut_table.assign(cap, -1);
+    n.int_lut_mask = cap - 1;
+    for (size_t i = 0; i < ni; i++) {
+      uint32_t h = hash_i64(n.int_lut[i].val);
+      for (size_t pos = h & n.int_lut_mask;; pos = (pos + 1) & n.int_lut_mask) {
+        if (n.int_lut_table[pos] < 0) {
+          n.int_lut_table[pos] = int32_t(i);
+          break;
+        }
+      }
+    }
+  }
+}
+
+inline PyObject *lookup_str_lut(const TNode &n, const char *s, size_t len) {
+  if (!n.str_lut_has_long && (len >= 64 || !(n.str_lut_len_mask & (uint64_t(1) << len)))) {
+    return nullptr;
+  }
+  if (!n.str_lut_table.empty()) {
+    uint32_t h = hash_bytes32(s, len);
+    const int32_t *tab = n.str_lut_table.data();
+    const TStrLut *luts = n.str_lut.data();
+    size_t mask = n.str_lut_mask;
+    for (size_t pos = h & mask;; pos = (pos + 1) & mask) {
+      int32_t idx = tab[pos];
+      if (idx < 0) {
+        return nullptr;
+      }
+      const TStrLut &e = luts[size_t(idx)];
+      if (e.hash == h && e.len == len && memcmp(e.s, s, len) == 0) {
+        return e.result;
+      }
+    }
+  }
+  for (const TStrLut &e : n.str_lut) {
+    if (e.len == len && memcmp(e.s, s, len) == 0) {
+      return e.result;
+    }
+  }
+  return nullptr;
+}
+
+inline PyObject *lookup_int_lut(const TNode &n, int64_t iv) {
+  if (!n.int_lut_table.empty()) {
+    uint32_t h = hash_i64(iv);
+    const int32_t *tab = n.int_lut_table.data();
+    const TIntLut *luts = n.int_lut.data();
+    size_t mask = n.int_lut_mask;
+    for (size_t pos = h & mask;; pos = (pos + 1) & mask) {
+      int32_t idx = tab[pos];
+      if (idx < 0) {
+        return nullptr;
+      }
+      if (luts[size_t(idx)].val == iv) {
+        return luts[size_t(idx)].result;
+      }
+    }
+  }
+  for (const TIntLut &e : n.int_lut) {
+    if (e.val == iv) {
+      return e.result;
+    }
+  }
+  return nullptr;
+}
+
 TypePlan *compile_plan(PyObject *type) {
   PyObject *desc = PyObject_CallOneArg(typed_describe, type);
   if (desc == nullptr) {
@@ -594,6 +707,7 @@ TypePlan *compile_plan(PyObject *type) {
       if (PySet_Contains(n.bools, Py_True) == 1) {
         n.bool_lut[1] = Py_True;
       }
+      finalize_luts(n);
       break;
     }
     case TKind::Enum: {
@@ -604,6 +718,7 @@ TypePlan *compile_plan(PyObject *type) {
       while (PyDict_Next(n.values, &pos, &k, &v)) {
         compile_lut_entry(n, k, v, true);
       }
+      finalize_luts(n);
       break;
     }
     case TKind::Tuple: {
@@ -1049,18 +1164,14 @@ template <class Src> struct TypedDecoder {
         } else if (k == 4 && !n.str_lut.empty()) {
           size_t slen;
           const char *s = src.b.str_at(src.b.tape[v], &slen);
-          for (const TStrLut &e : n.str_lut) {
-            if (e.len == slen && memcmp(e.s, s, slen) == 0) {
-              return Py_NewRef(e.result);
-            }
+          if (PyObject *res = lookup_str_lut(n, s, slen)) {
+            return Py_NewRef(res);
           }
         } else if (k == 2 && !n.int_lut.empty() && uint8_t(src.b.tape[v] >> 56) == 'l') {
           int64_t iv;
           memcpy(&iv, &src.b.tape[v + 1], 8);
-          for (const TIntLut &e : n.int_lut) {
-            if (e.val == iv) {
-              return Py_NewRef(e.result);
-            }
+          if (PyObject *res = lookup_int_lut(n, iv)) {
+            return Py_NewRef(res);
           }
         }
       }
@@ -1091,18 +1202,14 @@ template <class Src> struct TypedDecoder {
         } else if (k == 4 && !n.str_lut.empty()) {
           size_t slen;
           const char *s = src.b.str_at(src.b.tape[v], &slen);
-          for (const TStrLut &e : n.str_lut) {
-            if (e.len == slen && memcmp(e.s, s, slen) == 0) {
-              return Py_NewRef(e.result);
-            }
+          if (PyObject *res = lookup_str_lut(n, s, slen)) {
+            return Py_NewRef(res);
           }
         } else if (k == 2 && !n.int_lut.empty() && uint8_t(src.b.tape[v] >> 56) == 'l') {
           int64_t iv;
           memcpy(&iv, &src.b.tape[v + 1], 8);
-          for (const TIntLut &e : n.int_lut) {
-            if (e.val == iv) {
-              return Py_NewRef(e.result);
-            }
+          if (PyObject *res = lookup_int_lut(n, iv)) {
+            return Py_NewRef(res);
           }
         }
       }
